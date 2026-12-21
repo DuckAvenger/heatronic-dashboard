@@ -527,9 +527,9 @@ HTML = r"""<!doctype html><html lang="da"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Heatronic – temperaturer, drift og ferietilstand</title>
 <style>
 :root{--bg:#f4f6f9;--card:#fff;--fg:#17212b;--mut:#66768a;--line:#e3e8ef;--ok:#2f9e44;--warn:#e8590c;--off:#aab4c0;
---c1:#e03131;--c2:#f08c00;--c3:#1c7ed6;--c4:#2f9e44;--c5:#9c36b5;--bar:#1c7ed6;--acc:#1c7ed6;--a:#8895a7;
+--c1:#e03131;--c2:#f08c00;--c3:#1c7ed6;--c4:#2f9e44;--c5:#9c36b5;--c6:#2b2f36;--bar:#1c7ed6;--acc:#1c7ed6;--a:#8895a7;
 --sh:0 1px 2px rgba(16,24,40,.05),0 1px 3px rgba(16,24,40,.04)}
-@media(prefers-color-scheme:dark){:root{--bg:#0f141a;--card:#18202a;--fg:#e8eef4;--mut:#93a3b5;--line:#2a3643;--off:#556270;--sh:none}}
+@media(prefers-color-scheme:dark){:root{--c6:#dee2e6;--bg:#0f141a;--card:#18202a;--fg:#e8eef4;--mut:#93a3b5;--line:#2a3643;--off:#556270;--sh:none}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,"Segoe UI",Roboto,sans-serif;-webkit-text-size-adjust:100%}
 main{max-width:1040px;margin:0 auto;padding:20px 16px 44px}
@@ -594,8 +594,15 @@ h2{font-size:12.5px;text-transform:uppercase;letter-spacing:.09em;color:var(--mu
 .tabs{display:inline-flex;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--card)}
 .tabs button{border:0;background:transparent;color:var(--mut);padding:6px 13px;font:inherit;font-size:13px;font-weight:600;cursor:pointer}
 .tabs button+button{border-left:1px solid var(--line)}.tabs button.on{background:var(--fg);color:var(--bg)}
-canvas{width:100%;height:240px;display:block}
-.legend{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--mut);margin-top:8px}
+canvas{width:100%;height:260px;display:block;touch-action:pan-y}
+.cw{position:relative}
+.vl{position:absolute;top:10px;bottom:24px;width:1px;background:var(--mut);opacity:.6;display:none;pointer-events:none}
+.tip{position:absolute;top:8px;z-index:2;display:none;pointer-events:none;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 11px;box-shadow:0 6px 18px rgba(16,24,40,.2);font-size:12px;white-space:nowrap}
+.tip b{display:block;margin-bottom:5px;font-size:12px}
+.tip div{display:flex;align-items:center;gap:8px;padding:2px 0}.tip i{width:9px;height:9px;border-radius:50%;flex:none}
+.tip .v{margin-left:auto;padding-left:14px;font-weight:700;font-variant-numeric:tabular-nums}
+.legend i.dash{background:none!important;border-top:3px dashed var(--lc);height:0;width:20px}
+.legend{display:flex;gap:8px 18px;flex-wrap:wrap;font-size:12.5px;color:var(--fg);margin-top:10px}
 .legend i{display:inline-block;width:18px;height:3px;margin-right:6px;vertical-align:middle;border-radius:2px}
 table{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
 td,th{padding:8px 4px;border-bottom:1px solid var(--line);text-align:left}tr:last-child td{border-bottom:0}
@@ -638,7 +645,7 @@ pre{background:rgba(127,127,127,.12);padding:10px;border-radius:10px;overflow:au
 @media(max-width:600px){
  main{padding:14px 12px 36px}.tg{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.tt .ib{width:26px;height:26px;border-radius:8px}.tt .ib svg{width:15px;height:15px}.tt .lbl{font-size:10.5px;letter-spacing:.04em;min-width:0}.tt-top{gap:6px}.statrow{grid-template-columns:1fr;gap:10px}
  .val{font-size:25px}.card{padding:12px 13px}.tt{padding-left:17px}.pill{font-size:11.5px;padding:2px 8px}
- .seg{width:100%}.seg button{flex:1}.btn{flex:1 1 100%}.tl{gap:10px}.tl-t{font-size:20px}.hol{padding:12px 13px}.panel{padding:13px}canvas{height:210px}.sec{margin-top:22px}
+ .seg{width:100%}.seg button{flex:1}.btn{flex:1 1 100%}.tl{gap:10px}.tl-t{font-size:20px}.hol{padding:12px 13px}.panel{padding:13px}canvas{height:230px}.sec{margin-top:22px}
 }
 </style></head><body><main>
 <header>
@@ -667,13 +674,13 @@ pre{background:rgba(127,127,127,.12);padding:10px;border-radius:10px;overflow:au
 <div id="tab-graf" hidden>
  <section class="sec">
   <div class="sec-h"><h2>Temperaturer – historik</h2></div>
-  <div class="card"><div class="card-h"><div class="card-t">Temperaturforløb</div><div class="tabs" id="tabs"></div></div><canvas id="c_t"></canvas><div class="legend" id="lg_t"></div></div>
+  <div class="card"><div class="card-h"><div class="card-t">Temperaturforløb <span class="sec-n">(°C)</span></div><div class="tabs" id="tabs"></div></div><div class="cw"><canvas id="c_t"></canvas><div class="vl"></div><div class="tip"></div></div><div class="legend" id="lg_t"></div></div>
  </section>
  <section class="sec">
   <div class="sec-h"><h2>Drift og status</h2></div>
   <div class="card chips" id="chips"></div>
   <div class="grid gg" id="gauges"></div>
-  <div class="card"><div class="card-h"><div class="card-t">Modulation og brænder</div><span class="sec-n">historik</span></div><canvas id="c_p"></canvas><div class="legend" id="lg_p"></div></div>
+  <div class="card"><div class="card-h"><div class="card-t">Modulation og brænder</div><span class="sec-n">historik</span></div><div class="cw"><canvas id="c_p"></canvas><div class="vl"></div><div class="tip"></div></div><div class="legend" id="lg_p"></div></div>
   <div class="grid two">
    <div class="card"><div class="card-h"><div class="card-t">Tællere fra fyret</div></div><table id="cnt"></table></div>
    <div class="card"><div class="card-h"><div class="card-t">Koder og tilstand</div></div><table id="codes"></table></div>
@@ -724,30 +731,54 @@ function render(n){
  $("#codes").innerHTML=[["Display-kode",h.V_displaycode],["Årsagskode",h.V_causecode]].filter(([,v])=>v!=null).map(([l,v])=>`<tr><td>${l}</td><td class="r">${f(v,0)}</td></tr>`).join("")+`<tr><td colspan="2" class="sub">Kodernes betydning er ikke bekræftet.</td></tr>`;
 }
 function setup(cv){const d=window.devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;cv.width=w*d;cv.height=h*d;const c=cv.getContext("2d");c.setTransform(d,0,0,d,0,0);c.clearRect(0,0,w,h);return[c,w,h]}
-function chart(id,rows,series,opt){const[c,w,h]=setup($(id)),L=40,B=22,T=8,R=6;
+const WD=["søn","man","tirs","ons","tors","fre","lør"];
+function tlabel(t,span,full){const d=new Date(t*1000),hm=pad(d.getHours())+":"+pad(d.getMinutes());
+ if(full)return WD[d.getDay()]+" "+d.getDate()+"/"+(d.getMonth()+1)+" "+hm;
+ return span<=21600?hm:span<=172800?WD[d.getDay()]+" "+hm:WD[d.getDay()]+" "+d.getDate()+"/"+(d.getMonth()+1)}
+/* pæne akseværdier: hele trin (1, 2, 5, 10 ...), højst 7 intervaller */
+function axisScale(lo,hi){if(hi-lo<4){const m=(hi+lo)/2;lo=m-2;hi=m+2}
+ for(const st of [1,2,5,10,20,25,50,100]){const mn=Math.floor(lo/st)*st,mx=Math.ceil(hi/st)*st;if((mx-mn)/st<=7||st===100)return{mn,mx,st}}}
+function chart(id,rows,series,opt){const cv=$(id),[c,w,h]=setup(cv),L=42,B=24,T=10,R=10;
  const ix=series.map(s=>H.cols.indexOf(s.k));let vals=[];rows.forEach(r=>ix.forEach(i=>{if(r[i]!=null)vals.push(r[i])}));
- c.font="11px system-ui";c.fillStyle=css("--mut");
- if(!rows.length||!vals.length){c.fillText("Ingen historik endnu \u2013 der gemmes ét punkt i minuttet",L,40);return}
- let mn=opt.min!=null?opt.min:Math.floor(Math.min(...vals)/5)*5-2,mx=opt.max!=null?opt.max:Math.ceil(Math.max(...vals)/5)*5+2;if(mx-mn<4)mx=mn+4;
+ c.font="11px system-ui";c.fillStyle=css("--mut");cv._g=null;
+ if(!rows.length||!vals.length){c.textAlign="left";c.fillText("Ingen historik endnu \u2013 der gemmes ét punkt i minuttet",L,40);return}
+ let mn,mx,st;if(opt.min!=null){mn=opt.min;mx=opt.max;st=(mx-mn)/4}else{const a=axisScale(Math.min(...vals),Math.max(...vals));mn=a.mn;mx=a.mx;st=a.st}
  const t1=Date.now()/1000,t0=t1-H.span,X=t=>L+(w-L-R)*(t-t0)/(t1-t0),Y=v=>h-B-(h-B-T)*(v-mn)/(mx-mn);
- c.strokeStyle=css("--line");c.textAlign="right";
- for(let i=0;i<=4;i++){const v=mn+(mx-mn)*i/4,y=Y(v);c.beginPath();c.moveTo(L,y);c.lineTo(w-R,y);c.stroke();c.fillText(f(v,0),L-5,y+4)}
- for(let i=0;i<=4;i++){c.textAlign=i==0?"left":i==4?"right":"center";const t=t0+(t1-t0)*i/4,d=new Date(t*1000);
-  c.fillText(H.span>86400*2?d.toLocaleDateString("da-DK",{day:"2-digit",month:"2-digit"}):d.toLocaleTimeString("da-DK",{hour:"2-digit",minute:"2-digit"}),L+(w-L-R)*i/4,h-6)}
- series.forEach((s,si)=>{const i=ix[si];c.strokeStyle=css(s.c);c.fillStyle=css(s.c);c.lineWidth=s.w||2;c.setLineDash(s.dash||[]);
-  if(s.area){c.globalAlpha=.25;c.beginPath();let st=null,last=null;
-   rows.forEach(r=>{const v=r[i];if(v==null)return;const x=X(r[0]);if(st==null){st=x;c.moveTo(x,Y(mn))}c.lineTo(x,Y(v));last=x});
-   if(st!=null){c.lineTo(last,Y(mn));c.closePath();c.fill()}c.globalAlpha=1}
-  c.beginPath();let pen=false,px=0;
-  rows.forEach(r=>{const v=r[i];if(v==null){pen=false;return}const x=X(r[0]);if(pen&&x-px>(H.span>86400*2?3600:900)*(w-L)/(t1-t0))pen=false;pen?c.lineTo(x,Y(v)):c.moveTo(x,Y(v));pen=true;px=x});c.stroke();c.setLineDash([])});}
+ c.lineWidth=1;c.textAlign="right";
+ for(let v=mn;v<=mx+st/1000;v+=st){const y=Math.round(Y(v))+.5;c.strokeStyle=css("--line");c.beginPath();c.moveTo(L,y);c.lineTo(w-R,y);c.stroke();c.fillStyle=css("--mut");c.fillText(f(v,st<1?1:0),L-7,y+4)}
+ if(mn<0&&mx>0){const y=Math.round(Y(0))+.5;c.strokeStyle=css("--mut");c.globalAlpha=.55;c.beginPath();c.moveTo(L,y);c.lineTo(w-R,y);c.stroke();c.globalAlpha=1}
+ const nt=w<420?2:w<700?3:5;c.fillStyle=css("--mut");
+ for(let i=0;i<=nt;i++){c.textAlign=i==0?"left":i==nt?"right":"center";c.fillText(tlabel(t0+(t1-t0)*i/nt,H.span),L+(w-L-R)*i/nt+(i==0?-4:0),h-7)}
+ const gap=(H.span>86400*2?3600:900)*(w-L)/(t1-t0);
+ series.forEach((s,si)=>{const i=ix[si];c.strokeStyle=css(s.c);c.fillStyle=css(s.c);c.lineJoin="round";c.lineCap="round";c.lineWidth=s.w||2.2;c.setLineDash(s.dash||[]);
+  if(s.area){c.globalAlpha=.25;c.beginPath();let a=null,last=null;
+   rows.forEach(r=>{const v=r[i];if(v==null)return;const x=X(r[0]);if(a==null){a=x;c.moveTo(x,Y(mn))}c.lineTo(x,Y(v));last=x});
+   if(a!=null){c.lineTo(last,Y(mn));c.closePath();c.fill()}c.globalAlpha=1}
+  c.beginPath();let pen=false,px=0,lx=null,ly=null;
+  rows.forEach(r=>{const v=r[i];if(v==null){pen=false;return}const x=X(r[0]),y=Y(v);if(pen&&x-px>gap)pen=false;pen?c.lineTo(x,y):c.moveTo(x,y);pen=true;px=x;lx=x;ly=y});c.stroke();c.setLineDash([]);
+  if(!s.area&&lx!=null){c.beginPath();c.arc(lx,ly,3.6,0,7);c.fillStyle=css(s.c);c.fill();c.lineWidth=1.5;c.strokeStyle=css("--card");c.stroke()}});
+ cv._g={rows,w,L,R,X,t0,t1,span:H.span,series,ix,unit:opt.unit||"",gap};hover(cv)}
+/* markør: hold musen (eller fingeren) over grafen for at se værdierne på et tidspunkt */
+function hover(cv){if(cv._h)return;cv._h=1;const wrap=cv.parentElement,vl=wrap.querySelector(".vl"),tip=wrap.querySelector(".tip");
+ const hide=()=>{vl.style.display="none";tip.style.display="none"};
+ const move=e=>{const g=cv._g;if(!g)return hide();const p=e.touches?e.touches[0]:e,r=cv.getBoundingClientRect(),x=p.clientX-r.left;
+  if(x<g.L||x>g.w-g.R)return hide();
+  const t=g.t0+(x-g.L)/(g.w-g.L-g.R)*(g.t1-g.t0);let bi=-1,bd=1e18;g.rows.forEach((row,i)=>{const d=Math.abs(row[0]-t);if(d<bd){bd=d;bi=i}});
+  if(bi<0||bd>(g.span>172800?3600:900))return hide();
+  const row=g.rows[bi],xp=g.X(row[0]);let h="";
+  g.series.forEach((s,si)=>{const v=row[g.ix[si]];if(v==null)return;h+=`<div><i style="background:${css(s.c)}"></i><span>${esc(s.n)}</span><span class="v">${f(v,g.unit==="%"?0:1)} ${g.unit}</span></div>`});
+  if(!h)return hide();
+  tip.innerHTML=`<b>${tlabel(row[0],g.span,true)}</b>`+h;tip.style.display="block";vl.style.display="block";vl.style.left=xp+"px";
+  const tw=tip.offsetWidth;tip.style.left=(xp+16+tw>g.w?Math.max(4,xp-16-tw):xp+16)+"px"};
+ cv.addEventListener("mousemove",move);cv.addEventListener("mouseleave",hide);cv.addEventListener("touchstart",move,{passive:true});cv.addEventListener("touchmove",move,{passive:true});cv.addEventListener("touchend",hide)}
 /* samme rækkefølge og farver som temperaturfliserne */
-const TS=[{k:"t_out",c:"--c4",n:"Udetemperatur"},{k:"room",c:"--c2",n:"Rumtemperatur"},{k:"t_ist",c:"--c1",n:"Fremløb"},{k:"t_soll",c:"--c1",n:"Fremløb sat",dash:[5,4],w:1.5},{k:"t_ret",c:"--c3",n:"Retur"},{k:"dhw",c:"--c5",n:"Varmt vand"}];
-function legend(id,S){$(id).innerHTML=S.map(s=>`<span><i style="background:${css(s.c)}"></i>${s.n}</span>`).join("")}
+const TS=[{k:"t_out",c:"--c4",n:"Udetemperatur"},{k:"room",c:"--c2",n:"Rumtemperatur"},{k:"t_ist",c:"--c1",n:"Fremløb"},{k:"t_soll",c:"--c6",n:"Fremløb sat",dash:[7,5],w:2},{k:"t_ret",c:"--c3",n:"Retur"},{k:"dhw",c:"--c5",n:"Varmt vand"}];
+function legend(id,S){$(id).innerHTML=S.map(s=>`<span><i ${s.dash?`class="dash" style="--lc:${css(s.c)}"`:`style="background:${css(s.c)}"`}></i>${s.n}</span>`).join("")}
 function charts(){if(!H||$("#tab-graf").hidden)return;
  const used=TS.filter(s=>{const i=H.cols.indexOf(s.k);return H.rows.some(r=>r[i]!=null&&r[i]!==0)||s.k==="t_out"&&H.rows.some(r=>r[i]!=null)});   /* skjul serier uden data */
- chart("#c_t",H.rows,used,{});legend("#lg_t",used);
+ chart("#c_t",H.rows,used,{unit:"\u00b0C"});legend("#lg_t",used);
  const rows=H.rows.map(r=>{const x=r.slice();const i=H.cols.indexOf("flame");x[i]=x[i]==null?null:x[i]*100;return x});
- chart("#c_p",rows,[{k:"power",c:"--c2",n:"Modulation %",area:true},{k:"flame",c:"--c1",n:"Brænder aktiv (% af tiden)",w:1.5}],{min:0,max:100});
+ chart("#c_p",rows,[{k:"power",c:"--c2",n:"Modulation %",area:true},{k:"flame",c:"--c1",n:"Brænder aktiv (% af tiden)",w:1.5}],{min:0,max:100,unit:"%"});
  legend("#lg_p",[{c:"--c2",n:"Modulation %"},{c:"--c1",n:"Brænder aktiv (% af tiden)"}])}
 function tabs(){$("#tabs").innerHTML="";[["6h","6 timer"],["24h","24 timer"],["7d","7 dage"]].forEach(([k,l])=>{const b=document.createElement("button");b.textContent=l;b.className=k===rng?"on":"";b.onclick=()=>{rng=k;tabs();hist()};$("#tabs").appendChild(b)})}
 async function hist(){try{H=await j("api/history?range="+rng);charts()}catch(e){}}
@@ -798,7 +829,7 @@ function main(){
   Object.entries(v).filter(([k,x])=>!known.has(k)&&!/spare/i.test(k)&&x).forEach(([k,x])=>{t+=tile(esc(k),f(x,1),"","rå værdi")})});
  $("#temps").innerHTML=t||`<div class="card sub">Ingen temperaturer modtaget endnu.</div>`;
  $("#fwst").innerHTML=st;
- $("#hcnote").textContent=!HCD?"":(!used.length?"Ingen FW120-data modtaget"+(circ[0]&&circ[0].err?" ("+circ[0].err+")":"")+".":(unused.length?"Heizkreis "+unused.join(", ")+": ingen data (ikke i brug)":""));
+ $("#hcnote").textContent=!HCD?"":(!used.length?"Ingen FW120-data modtaget"+(circ[0]&&circ[0].err?" ("+circ[0].err+")":"")+".":"");
 }
 function renderHC(d){HCD=d;main()}
 async function hcLive(){try{renderHC(await j("api/hc"))}catch(e){$("#hcnote").textContent="Fejl: "+e.message}}

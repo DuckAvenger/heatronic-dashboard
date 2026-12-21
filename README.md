@@ -55,7 +55,7 @@ Dette projekt er privat og er ikke tilknyttet HT3's forfatter, Bosch eller Junke
 - Ferietilstand: **Start nu** eller **Planlæg start**, valgfrit sluttidspunkt og **Afslut**. Når ferietilstanden er aktiv, kontrollerer dashboardet, at FW120 faktisk viser frostsikring.
 
 **Fanen Graf og drift**
-- Temperaturforløb for 6 timer, 24 timer eller 7 dage.
+- Temperaturforløb for 6 timer, 24 timer eller 7 dage. Hver temperatur har sin egen farve, de indstillede værdier er stiplede, og en markør viser alle værdier på et valgt tidspunkt, når du holder musen eller fingeren over grafen.
 - Brænder, pumper, modulation, tryk, tællere fra fyret og koder.
 - Modulation og brænderaktivitet som graf.
 
@@ -114,6 +114,10 @@ Planlagt til senere:
 ### Graf og drift
 
 ![Temperaturforløb, drift og status](docs/screenshots/graf-og-drift.png)
+
+Markøren viser værdierne for alle linjer på det tidspunkt, du peger på:
+
+![Temperaturforløb med markør](docs/screenshots/graf-markoer.png)
 
 ### Mobil (lyst og mørkt tema)
 
@@ -429,7 +433,7 @@ Hvis linjen er `for clientQueue in _ClientHandler._txqueue.items():`, så erstat
 ## Kendte begrænsninger
 
 - Afprøvet med **én** kombination: Heatronic 3, FW120 (kreds 1), ht_piduino og Raspberry Pi 1 Model B. Andre regulatorer kan sende andre felter eller kan ikke styres via `ht_netclient`.
-- Jeg har kun data fra **varmekreds 1**. Kredse 2-4 vises som "ikke i brug", når de ingen data har. Flere kredse med data er ikke afprøvet.
+- Jeg har kun data fra **varmekreds 1**. Kredse uden data vises ikke. Flere kredse med data er ikke afprøvet.
 - **Ingen gas- eller elforbrug.** De findes ikke på bussen.
 - Kun ferietilstand kan styres fra dashboardet. `ht_netclient` understøtter flere driftsarter og varmtvandsindstillinger, men de er ikke koblet på.
 - Tidsprogram, dag-/nattemperaturer og FW120's eget ferieprogram vises ikke, da de ikke findes i de felter, jeg har set.
