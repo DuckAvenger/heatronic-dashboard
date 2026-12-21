@@ -1,0 +1,969 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# Heatronic Dashboard
+# Copyright (C) 2026 DuckAvenger
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+# Built on hometop_HT3 (https://github.com/norberts1/hometop_HT3, GPL-3.0).
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""
+ht_dashboard.py - Dashboard for Junkers/Bosch Heatronic + FW120 (hometop_HT3)
+
+* Laeser HT3's RRD-filer med 'rrdtool lastupdate' (kun Python 3 + rrdtool, ingen pip-pakker)
+* Gemmer selv 1 raekke/minut i ht_dashboard.sqlite til graferne
+* Viser KUN maalte vaerdier fra bussen - ingen estimater af gas/el
+* FERIETILSTAND sender '-b frost' / '-b auto' via HT3's ht_netclient.py (kraever ht_proxy + ht_piduino).
+  Slaaet FRA indtil 'control_pin' er sat i ht_dashboard.json; kun de to kommandoer i 'actions' kan sendes.
+
+  python3 ht_dashboard.py discover   -> viser raa felter og tolkning
+  python3 ht_dashboard.py run        -> starter dashboard paa http://<pi>:8081
+"""
+import json, os, sys, time, sqlite3, threading, datetime, subprocess, hmac
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CFG_FILE = os.path.join(HERE, "ht_dashboard.json")
+HT3_SW = os.path.expanduser("~/hometop_HT3/HT3/sw")
+DEFAULTS = {
+    "rrd_dir": os.path.join(HT3_SW, "var/databases"),
+    "rrd_heater": "HT3_db_rrd_heizgeraet.rrd",
+    "rrd_dhw": "HT3_db_rrd_warmwasser.rrd",
+    "rrd_hc_pattern": "HT3_db_rrd_heizkreis{n}.rrd",   # FW120 heizkreis 1-4
+    "hc_circuits": 4,
+    "db": os.path.join(HERE, "ht_dashboard.sqlite"),
+    "sample_s": 15, "flush_s": 60, "stale_s": 300, "keep_days": 60, "scheduler_s": 30,
+    "host": "0.0.0.0", "port": 8081,
+
+    # ---------------- FERIETILSTAND ----------------
+    "control_pin": "",                              # TOM = ferietilstand slaaet fra
+    "netclient": os.path.join(HT3_SW, "ht_netclient.py"),
+    "netclient_stdin": "n\n",                       # svar paa 'Is controller-type any of CTxyz/CRxyz/CWxyz y/n ?'
+    "netclient_timeout_s": 30,
+    "holiday_temp": 15,                             # vises i dashboardet (FW120's frostsikring er indstillet paa FW120 selv)
+    "state_file": os.path.join(HERE, "ht_control_state.json"),
+    "control_log": os.path.join(HERE, "ht_control.log"),
+    # Begge er afproevet paa FW120: '-b frost' (iskrystal) og '-b auto' (drejeknap paa auto).
+    "actions": {
+        "holiday_on": [["-b", "frost"]],
+        "holiday_off": [["-b", "auto"]],
+    },
+}
+ACTION_LABELS = {
+    "holiday_on": "Ferietilstand TIL",
+    "holiday_off": "Ferietilstand FRA",
+}
+
+# kolonne i egen database -> felt i heizgeraet.rrd
+HIST = [
+    ("t_soll", "T_vorlauf_soll"), ("t_ist", "T_vorlauf_ist"), ("t_ret", "T_ruecklauf"),
+    ("t_out", "T_aussen"), ("t_mix", "T_mischer"), ("t_hyd", "T_hyd_switch"),
+    ("pressure", "V_pressure"),
+    ("c_op", "C_betrieb_gesamt"), ("c_opch", "C_betrieb_heizung"),
+    ("c_burn", "C_brenner_gesamt"), ("c_burnch", "C_brenner_heizung"),
+]
+COLS = [c for c, _ in HIST] + ["dhw", "power", "flame", "pump", "room"]   # 'room' = FW120's rumtemperatur (T_ist_HK)
+
+
+def load_cfg():
+    cfg = json.loads(json.dumps(DEFAULTS))
+    if os.path.exists(CFG_FILE):
+        with open(CFG_FILE, encoding="utf-8") as f:
+            user = json.load(f)
+        for k, v in user.items():
+            if k == "actions" and isinstance(v, dict):
+                cfg["actions"].update(v)            # gamle heat_/dhw_-actions ignoreres
+            else:
+                cfg[k] = v
+    return cfg
+
+
+def fnum(v):
+    try:
+        return None if v is None else float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def rrd_last(path):
+    out = subprocess.run(["rrdtool", "lastupdate", path], stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, universal_newlines=True, timeout=20)
+    if out.returncode != 0:
+        raise RuntimeError("rrdtool: %s" % out.stderr.strip())
+    lines = [l for l in out.stdout.splitlines() if l.strip()]
+    names = lines[0].split()
+    ts_s, vals = lines[1].split(":", 1)
+    return float(ts_s), {n: (None if v.upper() == "U" else fnum(v)) for n, v in zip(names, vals.split())}
+
+
+_cache = {"t": 0, "v": None}
+_lock = threading.Lock()
+
+
+def read_now(cfg, max_age=4):
+    """Laeser heater (+ evt. warmwasser). Cachet kort, saa mange browsere ikke spawner mange rrdtool-kald."""
+    with _lock:
+        if _cache["v"] is not None and time.time() - _cache["t"] < max_age:
+            return _cache["v"]
+        ts, h = rrd_last(os.path.join(cfg["rrd_dir"], cfg["rrd_heater"]))
+        dhw_ts, dhw = None, {}
+        try:
+            dhw_ts, dhw = rrd_last(os.path.join(cfg["rrd_dir"], cfg["rrd_dhw"]))
+        except Exception:
+            pass
+        v = {"ts": ts, "age": max(0, time.time() - ts), "heater": h, "dhw": dhw, "dhw_ts": dhw_ts}
+        _cache.update(t=time.time(), v=v)
+        return v
+
+
+def dhw_temp(dhw):
+    """Aktuel varmtvandstemperatur = foerste T_*ist*-felt der har en vaerdi."""
+    for k, v in dhw.items():
+        if k.startswith("T_") and "ist" in k.lower() and v is not None:
+            return v
+    return None
+
+
+# ---------------------------------------------------------------- FW120 / heizkreis
+_hc_cache, _hc_lock = {}, threading.Lock()
+
+
+def read_hc(cfg, n, max_age=4):
+    with _hc_lock:
+        c = _hc_cache.get(n)
+        if c and time.time() - c["t"] < max_age:
+            return c["v"]
+        ts, vals = rrd_last(os.path.join(cfg["rrd_dir"], cfg["rrd_hc_pattern"].format(n=n)))
+        v = {"n": n, "ts": ts, "age": max(0, time.time() - ts), "vals": vals}
+        _hc_cache[n] = {"t": time.time(), "v": v}
+        return v
+
+
+def api_hc(cfg):
+    circuits = []
+    for n in range(1, int(cfg["hc_circuits"]) + 1):
+        try:
+            circuits.append(read_hc(cfg, n))
+        except Exception as e:                                           # noqa
+            circuits.append({"n": n, "err": str(e), "vals": None})
+    return {"circuits": circuits}
+
+
+# ---------------------------------------------------------------- egen database
+def open_db(cfg):
+    con = sqlite3.connect(cfg["db"], timeout=30)
+    con.execute("CREATE TABLE IF NOT EXISTS samples(ts INTEGER PRIMARY KEY, %s)" % ", ".join("%s REAL" % c for c in COLS))
+    have = {r[1] for r in con.execute("PRAGMA table_info(samples)")}
+    for c in COLS:                                   # opgrader en database fra en aeldre version (tilfoej manglende kolonner)
+        if c not in have:
+            con.execute("ALTER TABLE samples ADD COLUMN %s REAL" % c)
+    con.commit()
+    return con
+
+
+def collector(cfg, stop):
+    db = open_db(cfg)
+    last_warn, last_flush, last_clean = 0, time.time(), 0
+    acc = {}
+    src = {"t_soll": "T_vorlauf_soll", "t_ist": "T_vorlauf_ist", "t_ret": "T_ruecklauf",
+           "t_out": "T_aussen", "t_mix": "T_mischer", "t_hyd": "T_hyd_switch"}
+
+    def reset():
+        acc.clear()
+        acc.update({"avg": {c: [] for c in ("t_soll", "t_ist", "t_ret", "t_out", "t_mix", "t_hyd", "dhw", "room")},
+                    "power": [], "flame": [], "pump": [], "last": {}})
+    reset()
+    while not stop.is_set():
+        t0 = time.time()
+        try:
+            n = read_now(cfg, max_age=0)
+            room = None
+            try:                                                     # FW120's rumtemperatur
+                hc1 = read_hc(cfg, 1, max_age=0)
+                if hc1["age"] <= cfg["stale_s"]:
+                    room = hc1["vals"].get("T_ist_HK")
+            except Exception:
+                pass
+            if n["age"] <= cfg["stale_s"]:                           # gem kun friske data
+                h = n["heater"]
+                for col in acc["avg"]:
+                    if col == "dhw":
+                        v = dhw_temp(n["dhw"])
+                    elif col == "room":
+                        v = room if room else None                   # 0 / ukendt = ingen maaling
+                    else:
+                        v = h.get(src[col])
+                    if v is not None:
+                        acc["avg"][col].append(v)
+                acc["power"].append(h.get("V_leistung") or 0.0)
+                acc["flame"].append(1.0 if (h.get("V_brenner_flamme") or 0) > 0 else 0.0)
+                acc["pump"].append(1.0 if (h.get("V_heizungs_pumpe") or 0) > 0 else 0.0)
+                for col, fld in HIST:
+                    if col in ("pressure", "c_op", "c_opch", "c_burn", "c_burnch") and h.get(fld) is not None:
+                        acc["last"][col] = h[fld]
+        except Exception as e:                                       # noqa
+            if time.time() - last_warn > 300:
+                print("[collector] %s" % e, file=sys.stderr, flush=True)
+                last_warn = time.time()
+        if time.time() - last_flush >= cfg["flush_s"]:
+            try:
+                if acc["power"]:
+                    avg = lambda l: (sum(l) / len(l)) if l else None
+                    row = {c: avg(acc["avg"][c]) for c in acc["avg"]}
+                    row.update(power=avg(acc["power"]), flame=avg(acc["flame"]), pump=avg(acc["pump"]))
+                    row.update({c: acc["last"].get(c) for c in ("pressure", "c_op", "c_opch", "c_burn", "c_burnch")})
+                    db.execute("INSERT OR REPLACE INTO samples(ts,%s) VALUES(?,%s)" % (",".join(COLS), ",".join("?" * len(COLS))),
+                               [int(time.time())] + [row.get(c) for c in COLS])
+                    db.commit()
+                if time.time() - last_clean > 86400:
+                    db.execute("DELETE FROM samples WHERE ts<?", (int(time.time()) - cfg["keep_days"] * 86400,))
+                    db.commit()
+                    last_clean = time.time()
+            except Exception as e:                                   # noqa
+                print("[flush] %s" % e, file=sys.stderr, flush=True)
+            reset()
+            last_flush = time.time()
+        stop.wait(max(0.5, cfg["sample_s"] - (time.time() - t0)))
+
+
+# ---------------------------------------------------------------- FERIETILSTAND
+class ControlError(Exception):
+    pass
+
+
+_ctl_lock = threading.Lock()
+_state_lock = threading.Lock()
+_fail = {}          # ip -> [tidspunkter for forkert PIN]
+
+
+def load_state(cfg):
+    try:
+        with open(cfg["state_file"], encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {"holiday": None, "last": None}
+
+
+def save_state(cfg, st):
+    tmp = cfg["state_file"] + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f)
+    os.replace(tmp, cfg["state_file"])
+
+
+def ctl_log(cfg, msg):
+    line = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    print("[control] " + line, flush=True)
+    try:
+        with open(cfg["control_log"], "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def control_enabled(cfg):
+    return bool(str(cfg.get("control_pin") or "").strip())
+
+
+def check_pin(cfg, ip, pin):
+    now = time.time()
+    fails = [t for t in _fail.get(ip, []) if now - t < 300]
+    _fail[ip] = fails
+    if len(fails) >= 5:
+        raise ControlError("429|For mange forkerte forsøg - vent 5 minutter.")
+    if not hmac.compare_digest(str(pin or "").encode("utf-8"), str(cfg["control_pin"]).encode("utf-8")):
+        fails.append(now)
+        raise ControlError("403|Forkert PIN.")
+
+
+def run_netclient(cfg, args, stdin_text, timeout):
+    p = subprocess.Popen([sys.executable, cfg["netclient"]] + [str(a) for a in args],
+                         stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
+                         cwd=os.path.dirname(cfg["netclient"]) or None)
+    try:
+        out, _ = p.communicate(stdin_text, timeout=timeout)
+        return p.returncode, (out or "")
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, _ = p.communicate()
+        return -9, ((out or "") + "\n[timeout efter %s sek]" % timeout)
+
+
+def run_action(cfg, action):
+    """Koerer alle kommandoer for en action. Returnerer (ok, output)."""
+    cmds = cfg["actions"].get(action) or []
+    if not cmds:
+        raise ControlError("400|'%s' er ikke sat op i ht_dashboard.json (actions)." % action)
+    if not os.path.exists(cfg["netclient"]):
+        raise ControlError("500|Finder ikke ht_netclient.py: %s" % cfg["netclient"])
+    outs, ok = [], True
+    with _ctl_lock:
+        for argv in cmds:
+            args = [str(a).replace("{temp}", str(cfg["holiday_temp"])) for a in argv]
+            rc, out = run_netclient(cfg, args, cfg["netclient_stdin"], cfg["netclient_timeout_s"])
+            outs.append("$ ht_netclient.py %s\n%s" % (" ".join(args), out.strip()))
+            if rc != 0:
+                ok = False
+                break
+            if argv is not cmds[-1]:
+                time.sleep(1.5)                         # pause mellem kommandoer paa bussen
+    text = "\n".join(outs)[-2500:]
+    ctl_log(cfg, "%s -> %s | %s" % (action, "OK" if ok else "FEJL", text.replace("\n", " / ")[:400]))
+    return ok, text
+
+
+def parse_local(s, what):
+    """'2026-12-24T18:00' (datetime-local, lokal tid paa Pi'en) -> epoch."""
+    try:
+        return time.mktime(datetime.datetime.strptime(str(s), "%Y-%m-%dT%H:%M").timetuple())
+    except ValueError:
+        raise ControlError("400|Ugyldigt %s." % what)
+
+
+def _set_last(st, label, ok):
+    st["last"] = {"label": label, "ts": int(time.time()), "ok": ok}
+
+
+def do_action(cfg, action, start=None, until=None):
+    if action not in ACTION_LABELS:
+        raise ControlError("400|Ukendt handling.")
+    now = time.time()
+    if action == "holiday_on":
+        if not cfg["actions"].get("holiday_on"):
+            raise ControlError("400|holiday_on er ikke sat op i ht_dashboard.json.")
+        start_ts = parse_local(start, "starttidspunkt") if start else None
+        if start_ts is not None and start_ts <= now + 60:
+            start_ts = None                                   # tidspunkt i denne/forrige minut = start nu
+        until_ts = parse_local(until, "sluttidspunkt") if until else None
+        base = start_ts or now
+        if until_ts is not None and until_ts <= base + 60:
+            raise ControlError("400|Sluttidspunktet skal ligge efter starten.")
+        for t, nm in ((start_ts, "Starten"), (until_ts, "Slutningen")):
+            if t is not None and t > now + 90 * 86400:
+                raise ControlError("400|%s kan højst planlægges 90 dage frem." % nm)
+        if start_ts is None:                                  # START NU
+            ok, out = run_action(cfg, "holiday_on")
+            with _state_lock:
+                st = load_state(cfg)
+                _set_last(st, "Ferietilstand startet", ok)
+                if ok:
+                    st["holiday"] = {"status": "active", "start": int(now), "until": until_ts, "temp": cfg["holiday_temp"], "retry": 0}
+                save_state(cfg, st)
+            return ok, out
+        with _state_lock:                                     # PLANLAEG
+            st = load_state(cfg)
+            st["holiday"] = {"status": "planned", "start": start_ts, "until": until_ts, "temp": cfg["holiday_temp"], "retry": 0}
+            _set_last(st, "Ferietilstand planlagt", True)
+            save_state(cfg, st)
+        ctl_log(cfg, "Ferietilstand planlagt: start %s, slut %s" % (time.strftime("%Y-%m-%d %H:%M", time.localtime(start_ts)),
+                                                                   time.strftime("%Y-%m-%d %H:%M", time.localtime(until_ts)) if until_ts else "ingen"))
+        return True, "Planlagt - der sendes ingen kommando før starttidspunktet."
+    # holiday_off
+    with _state_lock:
+        st = load_state(cfg)
+    h = st.get("holiday")
+    if h and h.get("status") == "planned":                    # kun en plan: slet den, send intet til anlaegget
+        with _state_lock:
+            st = load_state(cfg)
+            st["holiday"] = None
+            _set_last(st, "Planlagt ferietilstand annulleret", True)
+            save_state(cfg, st)
+        ctl_log(cfg, "Planlagt ferietilstand annulleret")
+        return True, "Den planlagte ferietilstand er annulleret (intet sendt til anlægget)."
+    ok, out = run_action(cfg, "holiday_off")
+    with _state_lock:
+        st = load_state(cfg)
+        _set_last(st, "Ferietilstand afsluttet", ok)
+        if ok:
+            st["holiday"] = None
+        save_state(cfg, st)
+    return ok, out
+
+
+def scheduler(cfg, stop):
+    """Starter en planlagt ferietilstand og afslutter den ved sluttidspunktet (overlever genstart)."""
+    while not stop.wait(cfg["scheduler_s"]):
+        try:
+            with _state_lock:
+                st = load_state(cfg)
+            h = st.get("holiday")
+            now = time.time()
+            if not h or now < h.get("retry", 0):
+                continue
+            status = h.get("status", "active")
+            if status == "planned":
+                if h.get("until") and now >= h["until"]:
+                    ctl_log(cfg, "Planlagt ferietilstand er udløbet uden at være startet - ryddet")
+                    with _state_lock:
+                        st = load_state(cfg)
+                        st["holiday"] = None
+                        _set_last(st, "Planlagt ferietilstand udløb uden start", False)
+                        save_state(cfg, st)
+                elif now >= h["start"]:
+                    ctl_log(cfg, "Starttidspunkt nået - sender holiday_on")
+                    ok, _ = run_action(cfg, "holiday_on")
+                    with _state_lock:
+                        st = load_state(cfg)
+                        _set_last(st, "Ferietilstand startet (planlagt)", ok)
+                        if st.get("holiday"):
+                            if ok:
+                                st["holiday"]["status"] = "active"
+                                st["holiday"]["start"] = int(time.time())
+                            else:
+                                st["holiday"]["retry"] = time.time() + 300      # proev igen om 5 min
+                        save_state(cfg, st)
+            elif h.get("until") and now >= h["until"]:
+                ctl_log(cfg, "Sluttidspunkt nået - sender holiday_off")
+                ok, _ = run_action(cfg, "holiday_off")
+                with _state_lock:
+                    st = load_state(cfg)
+                    _set_last(st, "Ferietilstand afsluttet (automatisk)", ok)
+                    if ok:
+                        st["holiday"] = None
+                    elif st.get("holiday"):
+                        st["holiday"]["retry"] = time.time() + 300
+                    save_state(cfg, st)
+        except Exception as e:                                          # noqa
+            ctl_log(cfg, "scheduler: %s" % e)
+            try:
+                with _state_lock:
+                    st = load_state(cfg)
+                    if st.get("holiday"):
+                        st["holiday"]["retry"] = time.time() + 300
+                        save_state(cfg, st)
+            except Exception:
+                pass
+
+
+def api_control_status(cfg):
+    with _state_lock:
+        st = load_state(cfg)
+    h = st.get("holiday")
+    if h and "status" not in h:
+        h["status"] = "active"                                          # gammel state-fil
+    return {"enabled": control_enabled(cfg), "configured": bool(cfg["actions"].get("holiday_on")),
+            "holiday_temp": cfg["holiday_temp"], "holiday": h, "last": st.get("last"), "now": time.time()}
+
+
+# ---------------------------------------------------------------- API
+def midnight():
+    d = datetime.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    return int(time.mktime(d.timetuple()))
+
+
+def api_now(cfg):
+    n = read_now(cfg)
+    out = {"ts": n["ts"], "age": n["age"], "stale": n["age"] > cfg["stale_s"], "heater": n["heater"], "dhw": n["dhw"], "counters_today": {}}
+    try:
+        db = sqlite3.connect(cfg["db"], timeout=30)
+        for col, fld in HIST:
+            if col.startswith("c_"):
+                r = db.execute("SELECT %s FROM samples WHERE ts>=? AND %s IS NOT NULL ORDER BY ts LIMIT 1" % (col, col), (midnight(),)).fetchone()
+                cur = n["heater"].get(fld)
+                if r and cur is not None and cur >= r[0]:
+                    out["counters_today"][fld] = cur - r[0]
+        db.close()
+    except Exception:
+        pass
+    return out
+
+
+RANGES = {"6h": (6 * 3600, 60), "24h": (24 * 3600, 300), "7d": (7 * 86400, 1800)}
+
+
+def api_history(cfg, rng):
+    span, b = RANGES.get(rng, RANGES["24h"])
+    db = sqlite3.connect(cfg["db"], timeout=30)
+    sel = ",".join("AVG(%s)" % c for c in COLS)
+    rows = db.execute("SELECT (ts/?)*? t, %s FROM samples WHERE ts>=? GROUP BY t ORDER BY t" % sel, (b, b, int(time.time()) - span)).fetchall()
+    db.close()
+    return {"cols": ["ts"] + COLS, "rows": [list(r) for r in rows], "span": span}
+
+
+def cmd_discover(cfg):
+    p = os.path.join(cfg["rrd_dir"], cfg["rrd_heater"])
+    try:
+        n = read_now(cfg, 0)
+    except Exception as e:
+        print("Fejl: %s\n-> tjek 'rrdtool' ('sudo apt-get install rrdtool') og rrd_dir i ht_dashboard.json" % e)
+        return 1
+    print("Kilde: %s\nSeneste opdatering: %s (%d sek siden)\n" % (p, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(n["ts"])), n["age"]))
+    print("heizgeraet:")
+    for k, v in n["heater"].items():
+        print("  %-20s %r" % (k, v))
+    print("\nwarmwasser (%s):" % cfg["rrd_dhw"])
+    for k, v in n["dhw"].items():
+        print("  %-20s %r" % (k, v))
+    print("\nVarmt vand-temperatur tolket som: %r" % dhw_temp(n["dhw"]))
+    try:
+        hc = read_hc(cfg, 1, 0)
+        print("\nFW120 heizkreis 1 (rumtemperatur T_ist_HK = %r):" % hc["vals"].get("T_ist_HK"))
+        for k, v in hc["vals"].items():
+            print("  %-20s %r" % (k, v))
+    except Exception as e:
+        print("\nFW120 heizkreis 1: %s" % e)
+    print("\nFerietilstand: %s" % ("AKTIV (control_pin er sat)" if control_enabled(cfg) else "slået fra (sæt control_pin i ht_dashboard.json)"))
+    print("ht_netclient: %s (%s)" % (cfg["netclient"], "findes" if os.path.exists(cfg["netclient"]) else "FINDES IKKE"))
+    for k in ACTION_LABELS:
+        print("  %-12s %s" % (k, cfg["actions"].get(k) or "- ikke sat op -"))
+    return 0
+
+
+# ---------------------------------------------------------------- web
+HTML = r"""<!doctype html><html lang="da"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Heatronic – temperaturer, drift og ferietilstand</title>
+<style>
+:root{--bg:#f4f6f9;--card:#fff;--fg:#17212b;--mut:#66768a;--line:#e3e8ef;--ok:#2f9e44;--warn:#e8590c;--off:#aab4c0;
+--c1:#e03131;--c2:#f08c00;--c3:#1c7ed6;--c4:#2f9e44;--c5:#9c36b5;--bar:#1c7ed6;--acc:#1c7ed6;--a:#8895a7;
+--sh:0 1px 2px rgba(16,24,40,.05),0 1px 3px rgba(16,24,40,.04)}
+@media(prefers-color-scheme:dark){:root{--bg:#0f141a;--card:#18202a;--fg:#e8eef4;--mut:#93a3b5;--line:#2a3643;--off:#556270;--sh:none}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,"Segoe UI",Roboto,sans-serif;-webkit-text-size-adjust:100%}
+main{max-width:1040px;margin:0 auto;padding:20px 16px 44px}
+svg{display:block}
+/* header */
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+.brand{display:flex;align-items:center;gap:12px}
+.logo{width:40px;height:40px;border-radius:12px;background:linear-gradient(135deg,#f08c00,#e8590c);color:#fff;display:flex;align-items:center;justify-content:center;box-shadow:var(--sh)}
+h1{font-size:21px;line-height:1.1;margin:0;font-weight:700;letter-spacing:-.01em}
+.tag{font-size:12px;color:var(--mut);margin-top:2px}
+#upd{display:inline-flex;align-items:center;gap:8px;padding:6px 13px;border:1px solid var(--line);border-radius:999px;background:var(--card);font-size:13px;color:var(--mut);box-shadow:var(--sh)}
+#upd .live{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px rgba(47,158,68,.2);flex:none}
+#upd .live.old{background:var(--warn);box-shadow:0 0 0 3px rgba(232,89,12,.22)}
+.banner{background:#fff3bf;color:#5c4400;border:1px solid #f1c40f;border-radius:12px;padding:10px 14px;margin:0 0 14px;display:none}
+/* faner */
+.mtabs{display:flex;gap:4px;border-bottom:1px solid var(--line)}
+.mtabs button{border:0;border-bottom:3px solid transparent;background:transparent;color:var(--mut);padding:10px 16px;font:inherit;font-weight:600;cursor:pointer;margin-bottom:-1px;border-radius:8px 8px 0 0}
+.mtabs button.on{color:var(--fg);border-bottom-color:var(--acc)}.mtabs button:hover{color:var(--fg)}
+/* sektioner */
+.sec{margin-top:26px}.sec>*+*{margin-top:12px}.sec>.sec-h{margin-top:0}
+.sec-h{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+h2{font-size:12.5px;text-transform:uppercase;letter-spacing:.09em;color:var(--mut);margin:0;font-weight:700}
+.sec-n{font-size:12px;color:var(--mut)}
+.grid{display:grid;gap:12px}
+.tg{grid-template-columns:repeat(auto-fit,minmax(215px,1fr))}
+.gg{grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}
+.two{grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
+.statrow{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px}
+/* kort */
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;box-shadow:var(--sh);min-width:0}
+.card-h{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.card-t{font-weight:650;font-size:14px}
+.lbl{color:var(--mut);font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.06em}
+.val{font-size:30px;font-weight:700;line-height:1.1;margin-top:4px;letter-spacing:-.01em;font-variant-numeric:tabular-nums}
+.val small{font-size:14px;font-weight:600;color:var(--mut);letter-spacing:0}
+.sub{color:var(--mut);font-size:12px;margin-top:2px}
+/* ikon-badge */
+.ib{width:32px;height:32px;border-radius:10px;display:inline-flex;align-items:center;justify-content:center;flex:none;color:var(--a);background:rgba(127,127,127,.14);background:color-mix(in srgb,var(--a) 15%,transparent)}
+.ib.lg{width:46px;height:46px;border-radius:13px}.ib.lg svg{width:24px;height:24px}
+/* temperatur-fliser */
+.tt{display:flex;flex-direction:column;position:relative;overflow:hidden;padding-left:18px}
+.tt::before{content:"";position:absolute;left:0;top:0;bottom:0;width:5px;background:var(--a)}
+.tt-top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.tt .lbl{min-width:0;hyphens:manual;overflow-wrap:break-word;line-height:1.25;font-size:11px;letter-spacing:.04em}
+.pills{display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;padding-top:10px}
+.pill{font-size:12px;font-weight:600;padding:3px 10px;border-radius:999px;border:1px solid var(--a);background:rgba(127,127,127,.10);background:color-mix(in srgb,var(--a) 13%,transparent);white-space:nowrap}
+/* FW120 status */
+.stat{display:flex;align-items:center;gap:14px;padding:14px 16px}
+.stat.stt{background:var(--card);background:color-mix(in srgb,var(--a) 8%,var(--card));border-color:var(--line);border-color:color-mix(in srgb,var(--a) 38%,var(--line))}
+.st-b{min-width:0;flex:1}.st-top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.st-v{font-size:22px;font-weight:700;line-height:1.15;margin-top:2px}
+.code{font-size:11px;color:var(--mut);border:1px solid var(--line);border-radius:6px;padding:0 6px;white-space:nowrap}
+.st-auto{--a:#2f9e44}.st-man{--a:#e8590c}.lv-day{--a:#f59f00}.lv-night{--a:#5c6bc0}.lv-frost{--a:#15aabf}.st-unk{--a:#8895a7}.st-pon{--a:#2f9e44}.st-poff{--a:#8895a7}
+/* drift */
+.chips{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:0 28px;padding:6px 16px}
+.it{display:flex;align-items:center;gap:10px;padding:10px 2px;font-size:14px;font-weight:600;border-bottom:1px solid var(--line)}
+.it-s{margin-left:auto;font-size:12px;font-weight:500;color:var(--mut)}.it.on .it-s{color:var(--ok);font-weight:700}
+.dot{width:12px;height:12px;border-radius:50%;background:var(--off);flex:none}
+.dot.on{background:var(--ok);box-shadow:0 0 0 4px rgba(47,158,68,.2)}.dot.flame.on{background:var(--warn);box-shadow:0 0 0 4px rgba(232,89,12,.22)}
+.bar{height:10px;border-radius:6px;background:var(--line);overflow:hidden;margin-top:10px}.bar i{display:block;height:100%;background:var(--bar);width:0;transition:width .4s;border-radius:6px}
+/* graf */
+.tabs{display:inline-flex;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--card)}
+.tabs button{border:0;background:transparent;color:var(--mut);padding:6px 13px;font:inherit;font-size:13px;font-weight:600;cursor:pointer}
+.tabs button+button{border-left:1px solid var(--line)}.tabs button.on{background:var(--fg);color:var(--bg)}
+canvas{width:100%;height:240px;display:block}
+.legend{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--mut);margin-top:8px}
+.legend i{display:inline-block;width:18px;height:3px;margin-right:6px;vertical-align:middle;border-radius:2px}
+table{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
+td,th{padding:8px 4px;border-bottom:1px solid var(--line);text-align:left}tr:last-child td{border-bottom:0}
+th{color:var(--mut);font-size:11.5px;text-transform:uppercase;letter-spacing:.05em}td.r,th.r{text-align:right}
+/* ferietilstand */
+.badge{font-size:12px;font-weight:700;padding:4px 12px;border-radius:999px;border:1px solid var(--line);color:var(--mut);background:rgba(127,127,127,.10)}
+.badge.b-act{color:#c2410c;border-color:#f08c00;background:rgba(240,140,0,.14)}.badge.b-plan{color:var(--acc);border-color:var(--acc);background:rgba(28,126,214,.12)}
+.vh{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.vh-t{flex:1 1 280px;min-width:0}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--card)}
+.seg button{border:0;background:transparent;color:var(--fg);padding:9px 18px;font:inherit;font-weight:600;cursor:pointer}
+.seg button+button{border-left:1px solid var(--line)}.seg button.on{background:var(--acc);color:#fff}
+.hol{--a:#e8590c;margin-top:16px;border:1px solid rgba(232,89,12,.45);background:rgba(232,89,12,.07);border-radius:12px;padding:14px 16px}
+.hol.plan{--a:#1c7ed6;border-color:rgba(28,126,214,.45);background:rgba(28,126,214,.07)}
+.hol-h{display:flex;align-items:center;gap:9px;font-weight:700;font-size:14px}
+.hol-h i{width:9px;height:9px;border-radius:50%;background:var(--a);box-shadow:0 0 0 4px rgba(232,89,12,.2);flex:none}
+.hol.plan .hol-h i{box-shadow:0 0 0 4px rgba(28,126,214,.2)}
+.tl{display:flex;align-items:center;gap:16px;margin-top:12px}
+.tl-p{min-width:0}.tl-d{font-weight:650;font-size:14px;margin-top:3px}
+.tl-t{font-size:24px;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}.tl-t.sm{font-size:13px;font-weight:600;color:var(--mut)}
+.tl-l{flex:1;min-width:28px;height:2px;border-radius:2px;background:var(--a);opacity:.5;position:relative}
+.tl-l::after{content:"";position:absolute;right:0;top:-4px;width:8px;height:8px;border-top:2px solid var(--a);border-right:2px solid var(--a);transform:rotate(45deg)}
+.chk{margin-top:12px;padding-top:10px;border-top:1px dashed rgba(127,127,127,.35);font-size:13px}
+.chk span{display:inline-block;width:18px;font-weight:700}.chk.ok span{color:var(--ok)}.chk.wait span{color:var(--warn)}
+.panel{margin-top:16px;padding:16px;border:1px solid var(--line);border-radius:12px;background:rgba(127,127,127,.05)}
+.form{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;align-items:start}
+.fld label{display:block;font-size:12.5px;font-weight:650;margin-bottom:5px}.fld .opt{font-weight:400;color:var(--mut)}
+.fld input{width:100%;height:42px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:10px;padding:0 12px;font:inherit}
+.fld input:focus{outline:2px solid var(--acc);outline-offset:1px;border-color:transparent}
+.hint{font-size:11.5px;color:var(--mut);margin-top:5px}
+.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}
+.btn{height:42px;border:1px solid var(--acc);background:var(--acc);color:#fff;border-radius:10px;padding:0 18px;font:inherit;font-weight:650;cursor:pointer}
+.btn:hover{filter:brightness(1.07)}.btn.ghost{background:transparent;color:var(--acc)}.btn:disabled{opacity:.5;cursor:not-allowed}
+.foot{border-top:1px solid var(--line);margin-top:16px;padding-top:12px}
+.msg{margin-top:14px;font-size:13px;white-space:pre-wrap;word-break:break-word;border-radius:10px;padding:9px 12px;background:rgba(127,127,127,.10)}.msg:empty{display:none}
+.msg.ok{color:var(--ok);background:rgba(47,158,68,.10);border:1px solid rgba(47,158,68,.3)}
+.msg.err{color:#e03131;font-weight:600;background:rgba(224,49,49,.08);border:1px solid rgba(224,49,49,.3)}
+details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}details p{margin:6px 0 0}
+pre{background:rgba(127,127,127,.12);padding:10px;border-radius:10px;overflow:auto;font-size:12px;max-height:260px}
+@media(max-width:600px){
+ main{padding:14px 12px 36px}.tg{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.tt .ib{width:26px;height:26px;border-radius:8px}.tt .ib svg{width:15px;height:15px}.tt .lbl{font-size:10.5px;letter-spacing:.04em;min-width:0}.tt-top{gap:6px}.statrow{grid-template-columns:1fr;gap:10px}
+ .val{font-size:25px}.card{padding:12px 13px}.tt{padding-left:17px}.pill{font-size:11.5px;padding:2px 8px}
+ .seg{width:100%}.seg button{flex:1}.btn{flex:1 1 100%}.tl{gap:10px}.tl-t{font-size:20px}.hol{padding:12px 13px}.panel{padding:13px}canvas{height:210px}.sec{margin-top:22px}
+}
+</style></head><body><main>
+<header>
+ <div class="brand"><span class="logo"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3c1 4 5 5 5 10a5 5 0 0 1-10 0c0-2 1-3 2-4 0 2 1 3 2 3 0-3-1-5 1-9z"/></svg></span><div><h1>Heatronic</h1><div class="tag">FW120 · hometop HT3</div></div></div>
+ <div id="upd">Henter data…</div>
+</header>
+<div class="banner" id="stale"></div>
+
+<div class="mtabs" role="tablist" aria-label="Visning">
+ <button type="button" role="tab" id="mt-over" class="on" aria-selected="true">Oversigt</button>
+ <button type="button" role="tab" id="mt-graf" aria-selected="false">Graf og drift</button>
+</div>
+
+<div id="tab-over">
+ <section class="sec">
+  <div class="sec-h"><h2>Temperaturer</h2><span class="sec-n" id="hcnote"></span></div>
+  <div class="grid tg" id="temps"></div>
+  <div class="statrow" id="fwst"></div>
+ </section>
+ <section class="sec">
+  <div class="sec-h"><h2 id="hh">Ferietilstand (15 °C)</h2><span id="hbadge"></span></div>
+  <div class="card ctl" id="ctl">Henter…</div>
+ </section>
+</div>
+
+<div id="tab-graf" hidden>
+ <section class="sec">
+  <div class="sec-h"><h2>Temperaturer – historik</h2></div>
+  <div class="card"><div class="card-h"><div class="card-t">Temperaturforløb</div><div class="tabs" id="tabs"></div></div><canvas id="c_t"></canvas><div class="legend" id="lg_t"></div></div>
+ </section>
+ <section class="sec">
+  <div class="sec-h"><h2>Drift og status</h2></div>
+  <div class="card chips" id="chips"></div>
+  <div class="grid gg" id="gauges"></div>
+  <div class="card"><div class="card-h"><div class="card-t">Modulation og brænder</div><span class="sec-n">historik</span></div><canvas id="c_p"></canvas><div class="legend" id="lg_p"></div></div>
+  <div class="grid two">
+   <div class="card"><div class="card-h"><div class="card-t">Tællere fra fyret</div></div><table id="cnt"></table></div>
+   <div class="card"><div class="card-h"><div class="card-t">Koder og tilstand</div></div><table id="codes"></table></div>
+  </div>
+ </section>
+</div>
+
+</main><script>
+const $=s=>document.querySelector(s);
+const f=(n,d=1)=>n==null?"\u2013":Number(n).toLocaleString("da-DK",{minimumFractionDigits:d,maximumFractionDigits:d});
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+async function j(u){const r=await fetch(u);if(!r.ok)throw new Error(u+" "+r.status);return r.json()}
+const on=v=>v!=null&&v>0;
+const has=v=>v!=null&&v!==0;          // en temperatur der er sat og ikke 0
+let rng="24h",H=null;
+const IC={
+ room:'<path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/>',
+ flame:'<path d="M12 3c1 4 5 5 5 10a5 5 0 0 1-10 0c0-2 1-3 2-4 0 2 1 3 2 3 0-3-1-5 1-9z"/>',
+ therm:'<path d="M14 14.8V5a2 2 0 0 0-4 0v9.8a4 4 0 1 0 4 0z"/>',
+ drop:'<path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z"/>',
+ sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+ moon:'<path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/>',
+ snow:'<path d="M12 2v20M4.2 7l15.6 10M19.8 7L4.2 17"/><path d="M9 4l3 2 3-2M9 20l3-2 3 2"/>',
+ auto:'<path d="M21 12a9 9 0 0 1-15.5 6.2M3 12A9 9 0 0 1 18.5 5.8"/><path d="M18 2v4h-4M6 22v-4h4"/>',
+ hand:'<path d="M4 6h8M16 6h4M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="14" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>',
+ pump:'<circle cx="12" cy="12" r="3"/><path d="M12 3a9 9 0 0 1 9 9M12 21a9 9 0 0 1-9-9"/>',
+ diff:'<path d="M7 17V7M7 7l-3 3M7 7l3 3M17 7v10M17 17l-3-3M17 17l3-3"/>',
+ case:'<rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2M3 13h18"/>'};
+const svg=(k,sz)=>`<svg viewBox="0 0 24 24" width="${sz||18}" height="${sz||18}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${IC[k]||IC.therm}</svg>`;
+function tile(l,v,u,sub){return `<div class="card"><div class="lbl">${l}</div><div class="val">${v}${v!=="\u2013"&&u?` <small>${u}</small>`:""}</div>${sub?`<div class="sub">${sub}</div>`:""}</div>`}
+function item(l,v,cls){return `<div class="it ${on(v)?"on":""}"><span class="dot ${cls||""} ${on(v)?"on":""}"></span><span>${l}</span><span class="it-s">${on(v)?"Aktiv":"Fra"}</span></div>`}
+/* varmtvands-felter der ikke vises: lagertemperatur (dublet af Ist) og max-grænse */
+const DHW_HIDE=k=>/speicher|setpoint_max/i.test(k);
+function render(n){
+ const h=n.heater;
+ $("#upd").innerHTML=`<span class="live${n.stale?" old":""}"></span><span>Opdateret ${new Date(n.ts*1000).toLocaleTimeString("da-DK")}</span><span style="opacity:.75">\u00b7 ${Math.round(n.age)} sek. siden</span>`;
+ const b=$("#stale");if(n.stale){b.style.display="block";b.textContent="Data er ikke friske \u2013 sidste opdatering for "+Math.round(n.age/60)+" min. siden. Tjek at ht_proxy og ht_collgate kører."}else b.style.display="none";
+ NOW=n;main();
+ $("#chips").innerHTML=item("Flamme",h.V_brenner_flamme,"flame")+item("Brændermotor",h.V_brenner_motor)+item("Varmepumpe",h.V_heizungs_pumpe)+item("Ladepumpe (varmt vand)",h.V_speicher_pumpe)+item("Cirkulation",h.V_zirkula_pumpe);
+ const pw=Math.max(0,Math.min(100,h.V_leistung||0));
+ $("#gauges").innerHTML=`<div class="card"><div class="lbl">Modulation</div><div class="val">${f(h.V_leistung,0)} <small>%</small></div><div class="bar"><i style="width:${pw}%"></i></div></div>`
+  +(has(h.V_pressure)?tile("Tryk",f(h.V_pressure,1),"","rå værdi"):"")
+  +(has(h.Vch_pump_power)?tile("Pumpeydelse",f(h.Vch_pump_power,0),"%","rå værdi"):"")
+  +(h.V_modus!=null?tile("Driftsmode",f(h.V_modus,0),"","kode"):"");
+ const N=n.counters_today||{},nm=[["C_betrieb_gesamt","Drift, total"],["C_betrieb_heizung","Drift, rumvarme"],["C_brenner_gesamt","Brænder, total"],["C_brenner_heizung","Brænder, rumvarme"]];
+ $("#cnt").innerHTML="<tr><th>Tæller</th><th class='r'>Værdi</th><th class='r'>I dag</th></tr>"+nm.filter(([k])=>h[k]!=null).map(([k,l])=>`<tr><td>${l}</td><td class="r">${f(h[k],0)}</td><td class="r">${N[k]!=null?"+"+f(N[k],0):"\u2013"}</td></tr>`).join("");
+ $("#codes").innerHTML=[["Display-kode",h.V_displaycode],["Årsagskode",h.V_causecode]].filter(([,v])=>v!=null).map(([l,v])=>`<tr><td>${l}</td><td class="r">${f(v,0)}</td></tr>`).join("")+`<tr><td colspan="2" class="sub">Kodernes betydning er ikke bekræftet.</td></tr>`;
+}
+function setup(cv){const d=window.devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;cv.width=w*d;cv.height=h*d;const c=cv.getContext("2d");c.setTransform(d,0,0,d,0,0);c.clearRect(0,0,w,h);return[c,w,h]}
+function chart(id,rows,series,opt){const[c,w,h]=setup($(id)),L=40,B=22,T=8,R=6;
+ const ix=series.map(s=>H.cols.indexOf(s.k));let vals=[];rows.forEach(r=>ix.forEach(i=>{if(r[i]!=null)vals.push(r[i])}));
+ c.font="11px system-ui";c.fillStyle=css("--mut");
+ if(!rows.length||!vals.length){c.fillText("Ingen historik endnu \u2013 der gemmes ét punkt i minuttet",L,40);return}
+ let mn=opt.min!=null?opt.min:Math.floor(Math.min(...vals)/5)*5-2,mx=opt.max!=null?opt.max:Math.ceil(Math.max(...vals)/5)*5+2;if(mx-mn<4)mx=mn+4;
+ const t1=Date.now()/1000,t0=t1-H.span,X=t=>L+(w-L-R)*(t-t0)/(t1-t0),Y=v=>h-B-(h-B-T)*(v-mn)/(mx-mn);
+ c.strokeStyle=css("--line");c.textAlign="right";
+ for(let i=0;i<=4;i++){const v=mn+(mx-mn)*i/4,y=Y(v);c.beginPath();c.moveTo(L,y);c.lineTo(w-R,y);c.stroke();c.fillText(f(v,0),L-5,y+4)}
+ for(let i=0;i<=4;i++){c.textAlign=i==0?"left":i==4?"right":"center";const t=t0+(t1-t0)*i/4,d=new Date(t*1000);
+  c.fillText(H.span>86400*2?d.toLocaleDateString("da-DK",{day:"2-digit",month:"2-digit"}):d.toLocaleTimeString("da-DK",{hour:"2-digit",minute:"2-digit"}),L+(w-L-R)*i/4,h-6)}
+ series.forEach((s,si)=>{const i=ix[si];c.strokeStyle=css(s.c);c.fillStyle=css(s.c);c.lineWidth=s.w||2;c.setLineDash(s.dash||[]);
+  if(s.area){c.globalAlpha=.25;c.beginPath();let st=null,last=null;
+   rows.forEach(r=>{const v=r[i];if(v==null)return;const x=X(r[0]);if(st==null){st=x;c.moveTo(x,Y(mn))}c.lineTo(x,Y(v));last=x});
+   if(st!=null){c.lineTo(last,Y(mn));c.closePath();c.fill()}c.globalAlpha=1}
+  c.beginPath();let pen=false,px=0;
+  rows.forEach(r=>{const v=r[i];if(v==null){pen=false;return}const x=X(r[0]);if(pen&&x-px>(H.span>86400*2?3600:900)*(w-L)/(t1-t0))pen=false;pen?c.lineTo(x,Y(v)):c.moveTo(x,Y(v));pen=true;px=x});c.stroke();c.setLineDash([])});}
+/* samme rækkefølge og farver som temperaturfliserne */
+const TS=[{k:"t_out",c:"--c4",n:"Udetemperatur"},{k:"room",c:"--c2",n:"Rumtemperatur"},{k:"t_ist",c:"--c1",n:"Fremløb"},{k:"t_soll",c:"--c1",n:"Fremløb sat",dash:[5,4],w:1.5},{k:"t_ret",c:"--c3",n:"Retur"},{k:"dhw",c:"--c5",n:"Varmt vand"}];
+function legend(id,S){$(id).innerHTML=S.map(s=>`<span><i style="background:${css(s.c)}"></i>${s.n}</span>`).join("")}
+function charts(){if(!H||$("#tab-graf").hidden)return;
+ const used=TS.filter(s=>{const i=H.cols.indexOf(s.k);return H.rows.some(r=>r[i]!=null&&r[i]!==0)||s.k==="t_out"&&H.rows.some(r=>r[i]!=null)});   /* skjul serier uden data */
+ chart("#c_t",H.rows,used,{});legend("#lg_t",used);
+ const rows=H.rows.map(r=>{const x=r.slice();const i=H.cols.indexOf("flame");x[i]=x[i]==null?null:x[i]*100;return x});
+ chart("#c_p",rows,[{k:"power",c:"--c2",n:"Modulation %",area:true},{k:"flame",c:"--c1",n:"Brænder aktiv (% af tiden)",w:1.5}],{min:0,max:100});
+ legend("#lg_p",[{c:"--c2",n:"Modulation %"},{c:"--c1",n:"Brænder aktiv (% af tiden)"}])}
+function tabs(){$("#tabs").innerHTML="";[["6h","6 timer"],["24h","24 timer"],["7d","7 dage"]].forEach(([k,l])=>{const b=document.createElement("button");b.textContent=l;b.className=k===rng?"on":"";b.onclick=()=>{rng=k;tabs();hist()};$("#tabs").appendChild(b)})}
+async function hist(){try{H=await j("api/history?range="+rng);charts()}catch(e){}}
+async function live(){try{render(await j("api/now"))}catch(e){$("#upd").textContent="Fejl: "+e.message}}
+
+/* ---------------- Temperaturer + FW120 samlet ---------------- */
+let NOW=null,HCD=null;
+/* Tekster til status og niveau er afprøvet med FW120's drejeknap, ikke fra en officiel beskrivelse. */
+const HC_STATUS={1:["Manuel","drejeknap fast på dag, nat eller frost","st-man","hand"],2:["Auto","følger tidsprogram","st-auto","auto"]};
+const HC_NIVEAU={1:["Frostsikring","","lv-frost","snow"],2:["Nat","","lv-night","moon"],3:["Dag","","lv-day","sun"]};
+/* temperatur-flise: målt værdi stor, sat værdi(er) som farvet pille i samme boks (kun tallet) */
+function ttile(label,v,col,sats,ic){const pills=(sats||[]).filter(s=>s&&s[1]!=null&&s[1]!==0).map(s=>`<span class="pill" title="Sat værdi">${s[0]?s[0]+" ":""}${f(s[1])} \u00b0C</span>`).join("");
+ return `<div class="card tt" style="--a:var(${col})"><div class="tt-top"><span class="lbl">${label}</span><span class="ib">${svg(ic)}</span></div><div class="val">${f(v)}${v!=null?` <small>\u00b0C</small>`:""}</div><div class="pills">${pills}</div></div>`}
+function stile(label,v,map){const m=map[v]||[f(v,0),"kode \u2013 betydning ikke bekræftet","st-unk","therm"];
+ return `<div class="card stat stt ${m[2]}"><span class="ib lg">${svg(m[3],24)}</span><div class="st-b"><div class="st-top"><span class="lbl">${label}</span><span class="code">kode ${f(v,0)}</span></div><div class="st-v">${m[0]}</div>${m[1]?`<div class="sub">${m[1]}</div>`:""}</div></div>`}
+function pstile(label,v){const o=on(v);return `<div class="card stat stt ${o?"st-pon":"st-poff"}"><span class="ib lg">${svg("pump",24)}</span><div class="st-b"><div class="st-top"><span class="lbl">${label}</span></div><div class="st-v">${o?"Aktiv":"Fra"}</div><div class="sub">${o?"pumpen kører":"pumpen står stille"}</div></div></div>`}
+function main(){
+ if(!NOW)return;
+ const h=NOW.heater,d=NOW.dhw||{},C1="--c1",C2="--c2",C3="--c3",C4="--c4",C5="--c5";
+ const inUse=c=>c.vals&&Object.entries(c.vals).some(([k,v])=>(/^T_(soll|ist)_HK$/.test(k)||/flow_desired/.test(k))&&v),
+  circ=HCD?HCD.circuits:[],used=circ.filter(inUse),unused=circ.filter(c=>!inUse(c)).map(c=>c.n),multi=used.length>1;
+ let t="",st="";
+ /* 1. udetemperatur (0,0 \u00b0C er en gyldig udetemperatur) */
+ if(h.T_aussen!=null)t+=ttile("Udetemperatur",h.T_aussen,C4,[],"therm");
+ /* 2. rumtemperatur fra FW120 */
+ used.forEach(c=>{const v=c.vals;if(has(v.T_ist_HK)||has(v.T_soll_HK))t+=ttile("Rumtemperatur"+(multi?" (kreds "+c.n+")":""),has(v.T_ist_HK)?v.T_ist_HK:null,C2,[["",v.T_soll_HK]],"room")});
+ /* 3. fremløb: fyrets sat og FW120's sat (begge vises, med kilde, hvis de er forskellige) */
+ const fw=used.length?(()=>{const v=used[0].vals,k=Object.keys(v).find(k=>/flow_desired/.test(k));return k?v[k]:null})():null;
+ if(h.T_vorlauf_ist!=null){const sats=[];if(h.T_vorlauf_soll!=null)sats.push(["",h.T_vorlauf_soll]);
+  if(fw!=null&&fw!==0&&fw!==h.T_vorlauf_soll)sats.push(["",fw]);
+  if(sats.length>1){sats[0][0]="fyr";sats[1][0]="FW120"}
+  t+=ttile("Fremløbs\u00adtemperatur",h.T_vorlauf_ist,C1,sats,"flame")}
+ if(has(h.T_ruecklauf))t+=ttile("Retur",h.T_ruecklauf,C3,[],"therm");
+ if(has(h.T_vorlauf_ist)&&has(h.T_ruecklauf))t+=`<div class="card tt" style="--a:var(${C3})"><div class="tt-top"><span class="lbl">\u0394T fremløb\u2013retur</span><span class="ib">${svg("diff")}</span></div><div class="val">${f(h.T_vorlauf_ist-h.T_ruecklauf)} <small>K</small></div><div class="pills"></div></div>`;
+ if(has(h.T_mischer))t+=ttile("Blandeventil",h.T_mischer,C3,[],"therm");
+ if(has(h.T_hyd_switch))t+=ttile("Hydr. vekselventil",h.T_hyd_switch,C3,[],"therm");
+ /* 4. varmt vand: ist + sat i samme boks; speicher og setpoint_max skjules */
+ const dk=Object.keys(d).filter(k=>k.startsWith("T_")&&!DHW_HIDE(k)),ist=dk.find(k=>/ist/i.test(k)),soll=dk.find(k=>/soll/i.test(k));
+ if((ist&&has(d[ist]))||(soll&&has(d[soll])))t+=ttile("Varmt vand",ist&&has(d[ist])?d[ist]:null,C5,[["",soll?d[soll]:null]],"drop");
+ dk.filter(k=>k!==ist&&k!==soll&&has(d[k])).forEach(k=>{t+=ttile("Varmt vand ("+esc(k.replace(/^T_/,"").toLowerCase())+")",d[k],C5,[],"drop")});
+ /* FW120 status */
+ used.forEach(c=>{const v=c.vals,sfx=multi?" (kreds "+c.n+")":"";
+  if(v.V_operation_status!=null)st+=stile("Driftsstatus"+sfx,v.V_operation_status,HC_STATUS);
+  if(v.V_tempera_niveau!=null)st+=stile("Temperaturniveau"+sfx,v.V_tempera_niveau,HC_NIVEAU);
+  if(v.V_hk_pumpe!=null)st+=pstile("Cirkulationspumpe"+sfx,v.V_hk_pumpe);
+  const flowK=Object.keys(v).find(k=>/flow_desired/.test(k)),
+   known=new Set(["T_soll_HK","T_ist_HK","V_hk_pumpe","V_betriebs_art","V_tempera_niveau","V_operation_status",flowK]);
+  Object.entries(v).filter(([k,x])=>!known.has(k)&&!/spare/i.test(k)&&x).forEach(([k,x])=>{t+=tile(esc(k),f(x,1),"","rå værdi")})});
+ $("#temps").innerHTML=t||`<div class="card sub">Ingen temperaturer modtaget endnu.</div>`;
+ $("#fwst").innerHTML=st;
+ $("#hcnote").textContent=!HCD?"":(!used.length?"Ingen FW120-data modtaget"+(circ[0]&&circ[0].err?" ("+circ[0].err+")":"")+".":(unused.length?"Heizkreis "+unused.join(", ")+": ingen data (ikke i brug)":""));
+}
+function renderHC(d){HCD=d;main()}
+async function hcLive(){try{renderHC(await j("api/hc"))}catch(e){$("#hcnote").textContent="Fejl: "+e.message}}
+
+/* ---------------- FERIETILSTAND ---------------- */
+let C=null,pin=sessionStorage.getItem("ht_pin")||"",msgTxt="",msgCls="",lastOut="",startVal="",untilVal="",hmode="now",openD={};
+const pad=n=>String(n).padStart(2,"0"),localIn=d=>d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate())+"T"+pad(d.getHours())+":"+pad(d.getMinutes());
+const fmtT=ts=>new Date(ts*1000).toLocaleString("da-DK",{weekday:"short",day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"});
+const fmtIn=v=>new Date(v).toLocaleString("da-DK",{weekday:"short",day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"});
+const fmtD=ts=>{const d=new Date(ts*1000);return{d:d.toLocaleDateString("da-DK",{weekday:"short",day:"numeric",month:"short"}),t:pad(d.getHours())+":"+pad(d.getMinutes())}};
+async function post(body){
+ const r=await fetch("api/control",{method:"POST",headers:{"Content-Type":"application/json","X-Pin":pin},body:JSON.stringify(body)});
+ const t=await r.json().catch(()=>({error:"Ugyldigt svar"}));if(!r.ok)throw new Error(t.error||("Fejl "+r.status));return t}
+function showMsg(txt,cls){msgTxt=txt;msgCls=cls;const m=$("#msg");if(m){m.textContent=txt;m.className="msg "+cls}}
+/* hvad FW120 selv melder lige nu - bruges til at kontrollere at ferietilstanden er slået igennem */
+function fwNow(){if(!HCD)return null;const c=HCD.circuits.find(c=>c.vals&&c.vals.V_tempera_niveau!=null);if(!c)return null;
+ const v=c.vals,m=HC_NIVEAU[v.V_tempera_niveau];return{frost:v.V_tempera_niveau===1,txt:(m?m[0]:"niveau "+v.V_tempera_niveau)+(has(v.T_soll_HK)?" ("+f(v.T_soll_HK)+" \u00b0C)":"")}}
+async function control(){
+ try{C=await j("api/control_status")}catch(e){$("#ctl").textContent="Fejl: "+e.message;return}
+ const el=$("#ctl");$("#hh").textContent="Ferietilstand ("+C.holiday_temp+" \u00b0C)";$("#hbadge").innerHTML="";
+ if(!C.enabled){el.innerHTML=`<div style="font-weight:650">Ferietilstand er slået fra</div><div class="sub" style="margin-top:4px">Sæt en PIN i <code>ht_dashboard.json</code> (<code>"control_pin"</code>) og genstart tjenesten. Så får du her både <b>Start nu</b> og <b>Planlæg start</b>.</div>`;return}
+ if(!C.configured){el.innerHTML=`<div style="font-weight:650">Ferietilstand er ikke sat op</div><div class="sub" style="margin-top:4px"><code>holiday_on</code> mangler i <code>ht_dashboard.json</code>. Fjern <code>"actions"</code> fra filen, så bruges standarden (<code>-b frost</code> / <code>-b auto</code>).</div>`;return}
+ const hol=C.holiday,planned=hol&&hol.status==="planned",min=localIn(new Date());
+ $("#hbadge").innerHTML=!hol?`<span class="badge">Ikke aktiv</span>`:planned?`<span class="badge b-plan">Planlagt</span>`:`<span class="badge b-act">Aktiv</span>`;
+ /* 1. intro + valg */
+ let h=`<div class="vh"><span class="ib lg" style="--a:#e8590c">${svg("case",24)}</span>`
+  +`<div class="vh-t"><div class="card-t">Frostsikring mens du er væk</div><div class="sub">Indstilles til ${esc(C.holiday_temp)} \u00b0C \u2013 med det samme eller på et planlagt tidspunkt.</div></div>`
+  +`<div class="seg" role="radiogroup" aria-label="Start">`
+  +`<button type="button" role="radio" class="${hmode==="now"?"on":""}" aria-checked="${hmode==="now"}" data-m="now">Start nu</button>`
+  +`<button type="button" role="radio" class="${hmode==="plan"?"on":""}" aria-checked="${hmode==="plan"}" data-m="plan">Planlæg start</button></div></div>`;
+ /* 2. status med tidslinje */
+ if(hol){const a=fmtD(hol.start),u=hol.until?fmtD(hol.until):null,fw=planned?null:fwNow();
+  h+=`<div class="hol${planned?" plan":""}"><div class="hol-h"><i></i>${planned?"Ferietilstand er planlagt":"Ferietilstand er aktiv"}</div>`
+   +`<div class="tl"><div class="tl-p"><div class="lbl">${planned?"Starter":"Startet"}</div><div class="tl-d">${a.d}</div><div class="tl-t">${a.t}</div></div><div class="tl-l"></div>`
+   +`<div class="tl-p"><div class="lbl">Slutter</div>${u?`<div class="tl-d">${u.d}</div><div class="tl-t">${u.t}</div>`:`<div class="tl-d">Ingen</div><div class="tl-t sm">afslut manuelt</div>`}</div></div>`
+   +(fw?`<div class="chk ${fw.frost?"ok":"wait"}"><span>${fw.frost?"\u2713":"\u2026"}</span>FW120 viser nu: <b>${esc(fw.txt)}</b>${fw.frost?"":" \u2013 ikke frostsikring endnu, det kan tage et par minutter"}</div>`:"")+`</div>`}
+ /* 3. formular */
+ h+=`<div class="panel"><div class="form">`
+  +(hmode==="plan"?`<div class="fld"><label for="hstart">Start</label><input id="hstart" type="datetime-local" min="${min}" value="${esc(startVal)}"></div>`:"")
+  +`<div class="fld"><label for="huntil">Slut <span class="opt">(valgfrit)</span></label><input id="huntil" type="datetime-local" min="${min}" value="${esc(untilVal)}"><div class="hint">Lad feltet stå tomt for at afslutte manuelt.</div></div>`
+  +`<div class="fld"><label for="pin">PIN</label><input id="pin" type="password" inputmode="numeric" autocomplete="off" placeholder="PIN" value="${esc(pin)}"></div></div>`
+  +`<div class="actions"><button class="btn" type="button" id="hgo">${hmode==="plan"?"Planlæg ferietilstand":"Start ferietilstand nu"}</button>`
+  +`<button class="btn ghost" type="button" id="hoff">${planned?"Annullér plan":"Afslut ferietilstand"}</button></div>`
+  +`<div id="msg" class="msg ${msgCls}" role="status" aria-live="polite">${esc(msgTxt)}</div></div>`;
+ /* 4. bund */
+ const l=C.last;
+ h+=`<div class="foot"><div class="sub">${l?`Sidst: <b>${esc(l.label)}</b> ${fmtT(l.ts)} \u2013 ${l.ok?"uden fejl":"FEJLEDE"}`:"Ingen kommandoer sendt endnu"}. Status viser hvad der sidst blev <i>sendt</i>; FW120's egen status ses i boksene ovenfor.</div>`
+  +`<details data-k="info" ${openD.info?"open":""}><summary>Om ferietilstand</summary><p class="sub">Sætter FW120 på frostsikring (iskrystal), som du har målt til ${esc(C.holiday_temp)} \u00b0C. Temperaturen er indstillet på selve FW120 og ændres ikke herfra. Uden sluttidspunkt står varmen på frostsikring, indtil du trykker Afslut. Planlagt start og automatisk slut virker kun, mens dashboardet kører på Pi'en. Tidspunkter er Pi'ens lokale tid. PIN sendes uden kryptering på dit lokale netværk.</p></details>`
+  +(lastOut?`<details data-k="out" ${openD.out?"open":""}><summary>Vis svar fra ht_netclient</summary><pre>${esc(lastOut)}</pre></details>`:"")+`</div>`;
+ el.innerHTML=h;
+ el.querySelectorAll("details").forEach(d=>d.addEventListener("toggle",()=>{openD[d.dataset.k]=d.open}));
+ el.querySelectorAll(".seg button").forEach(b=>b.onclick=()=>{hmode=b.dataset.m;showMsg("","");control()});
+ const hs=el.querySelector("#hstart");if(hs)hs.oninput=e=>{startVal=e.target.value};
+ el.querySelector("#huntil").oninput=e=>{untilVal=e.target.value};
+ el.querySelector("#pin").oninput=e=>{pin=e.target.value;sessionStorage.setItem("ht_pin",pin)};
+ el.querySelector("#hgo").onclick=()=>send(hmode);el.querySelector("#hoff").onclick=()=>send("off");
+}
+async function send(mode){
+ if(!pin){showMsg("Indtast PIN først.","err");const p=$("#pin");if(p)p.focus();return}
+ if(mode==="plan"){if(!startVal){showMsg("Vælg et starttidspunkt for at planlægge.","err");const p=$("#hstart");if(p)p.focus();return}
+  if(new Date(startVal)<=new Date()){showMsg("Starttidspunktet ligger i fortiden. Vælg et senere tidspunkt, eller brug Start nu.","err");return}}
+ if(untilVal&&mode!=="off"&&new Date(untilVal)<=new Date(mode==="plan"?startVal:Date.now())){showMsg("Sluttidspunktet skal ligge efter starten.","err");return}
+ let q,body;
+ if(mode==="now"){q="Start ferietilstand nu (frostsikring "+C.holiday_temp+" \u00b0C)"+(untilVal?" indtil "+fmtIn(untilVal):", uden automatisk afslutning")+"?";body={action:"holiday_on",until:untilVal||null}}
+ else if(mode==="plan"){q="Planlæg ferietilstand fra "+fmtIn(startVal)+(untilVal?" til "+fmtIn(untilVal):", uden automatisk afslutning")+"?";body={action:"holiday_on",start:startVal,until:untilVal||null}}
+ else{const pl=C.holiday&&C.holiday.status==="planned";q=pl?"Annullér den planlagte ferietilstand?":"Afslut ferietilstand og sæt FW120 tilbage på automatik?";body={action:"holiday_off"}}
+ if(!confirm(q))return;
+ showMsg("Sender…","");lastOut="";
+ try{const r=await post(body);lastOut=r.output||"";
+  showMsg(r.ok?(mode==="now"?"Ferietilstand startet. Kontrollér i boksen ovenfor, at FW120 skifter til frostsikring (kan tage et par minutter).":mode==="plan"?"Ferietilstand planlagt.":"Afsluttet."):"FEJL fra ht_netclient \u2013 se svaret nedenfor.",r.ok?"ok":"err");
+  if(r.ok&&mode!=="off"){startVal="";untilVal="";if(mode==="plan")hmode="now"}}
+ catch(e){showMsg(e.message,"err")}
+ control()}
+
+/* ---------------- faner ---------------- */
+function showTab(t){const g=t==="graf";$("#tab-over").hidden=g;$("#tab-graf").hidden=!g;
+ [["over",!g],["graf",g]].forEach(([k,on_])=>{const b=$("#mt-"+k);b.classList.toggle("on",on_);b.setAttribute("aria-selected",String(on_))});
+ sessionStorage.setItem("ht_tab",t);if(g)charts()}
+$("#mt-over").onclick=()=>showTab("over");$("#mt-graf").onclick=()=>showTab("graf");
+showTab(sessionStorage.getItem("ht_tab")==="graf"?"graf":"over");
+tabs();live();hist();control();hcLive();setInterval(hcLive,10000);setInterval(live,5000);setInterval(hist,60000);setInterval(()=>{const a=document.activeElement;if(a&&a.tagName==="INPUT"&&a.closest("#ctl"))return;control()},10000);window.addEventListener("resize",charts);
+</script></body></html>"""
+
+
+def make_handler(cfg):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body, ctype):
+            data = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            try:
+                if u.path in ("/", "/index.html"):
+                    self._send(200, HTML, "text/html; charset=utf-8")
+                elif u.path == "/api/now":
+                    self._send(200, json.dumps(api_now(cfg)), "application/json")
+                elif u.path == "/api/history":
+                    self._send(200, json.dumps(api_history(cfg, parse_qs(u.query).get("range", ["24h"])[0])), "application/json")
+                elif u.path == "/api/hc":
+                    self._send(200, json.dumps(api_hc(cfg)), "application/json")
+                elif u.path == "/api/control_status":
+                    self._send(200, json.dumps(api_control_status(cfg)), "application/json")
+                else:
+                    self._send(404, "Not found", "text/plain")
+            except Exception as e:                                # noqa
+                self._send(500, json.dumps({"error": str(e)}), "application/json")
+
+        def do_POST(self):
+            u = urlparse(self.path)
+            try:
+                if u.path != "/api/control":
+                    return self._send(404, "Not found", "text/plain")
+                if not control_enabled(cfg):
+                    raise ControlError("403|Ferietilstand er slået fra (sæt control_pin i ht_dashboard.json).")
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 2048:
+                    raise ControlError("400|For stor forespørgsel.")
+                try:
+                    body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+                except ValueError:
+                    raise ControlError("400|Ugyldig forespørgsel.")
+                check_pin(cfg, self.client_address[0], self.headers.get("X-Pin"))
+                action = body.get("action")
+                if action == "ping":
+                    return self._send(200, json.dumps({"ok": True}), "application/json")
+                st_, un_ = body.get("start"), body.get("until")
+                if (st_ is not None and not isinstance(st_, str)) or (un_ is not None and not isinstance(un_, str)):
+                    raise ControlError("400|Ugyldig forespørgsel.")
+                ok, out = do_action(cfg, action, st_ or None, un_ or None)
+                self._send(200, json.dumps({"ok": ok, "output": out}), "application/json")
+            except ControlError as e:
+                code, _, msg = str(e).partition("|")
+                self._send(int(code) if code.isdigit() else 400, json.dumps({"error": msg or str(e)}), "application/json")
+            except Exception as e:                                # noqa
+                self._send(500, json.dumps({"error": str(e)}), "application/json")
+    return H
+
+
+def cmd_run(cfg):
+    open_db(cfg).close()
+    stop = threading.Event()
+    threading.Thread(target=collector, args=(cfg, stop), daemon=True).start()
+    if control_enabled(cfg):
+        threading.Thread(target=scheduler, args=(cfg, stop), daemon=True).start()
+        ctl_log(cfg, "Ferietilstand AKTIV (netclient=%s)" % cfg["netclient"])
+    srv = ThreadingHTTPServer((cfg["host"], cfg["port"]), make_handler(cfg))
+    print("Dashboard: http://%s:%d" % (cfg["host"], cfg["port"]), flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    stop.set()
+    return 0
+
+
+if __name__ == "__main__":
+    c = load_cfg()
+    mode = sys.argv[1] if len(sys.argv) > 1 else "run"
+    sys.exit(cmd_discover(c) if mode == "discover" else cmd_run(c) if mode == "run" else print(__doc__) or 1)
