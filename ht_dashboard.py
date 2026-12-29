@@ -24,10 +24,11 @@ ht_dashboard.py - Dashboard for Junkers/Bosch Heatronic + FW120 (hometop_HT3)
 * Laeser HT3's RRD-filer med 'rrdtool lastupdate' (kun Python 3 + rrdtool, ingen pip-pakker)
 * Gemmer selv 1 raekke/minut i ht_dashboard.sqlite til graferne
 * Viser KUN maalte vaerdier fra bussen - ingen estimater af gas/el
+* Viser alderen paa data; forældede bokse nedtones. Er en RRD-fil laast (HT3 skriver), bruges seneste kendte vaerdier.
 * FERIETILSTAND sender '-b frost' / '-b auto' via HT3's ht_netclient.py (kraever ht_proxy + ht_piduino).
   Slaaet FRA indtil 'control_pin' er sat i ht_dashboard.json; kun de to kommandoer i 'actions' kan sendes.
 
-  python3 ht_dashboard.py discover   -> viser raa felter og tolkning
+  python3 ht_dashboard.py discover   -> viser raa felter, alder og tolkning
   python3 ht_dashboard.py run        -> starter dashboard paa http://<pi>:8081
 """
 import json, os, sys, time, sqlite3, threading, datetime, subprocess, hmac
@@ -97,11 +98,23 @@ def fnum(v):
         return None
 
 
+def fmt_age(s):
+    """Alder i sekunder -> '12 sek.', '5 min.', '3 t. 20 min.' eller '1256 dage 4 t.'"""
+    s = int(max(0, s))
+    if s < 90:
+        return "%d sek." % s
+    if s < 7200:
+        return "%d min." % round(s / 60.0)
+    if s < 172800:
+        return "%d t. %d min." % (s // 3600, (s % 3600) // 60)
+    return "%d dage %d t." % (s // 86400, (s % 86400) // 3600)
+
+
 def rrd_last(path):
     out = subprocess.run(["rrdtool", "lastupdate", path], stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, universal_newlines=True, timeout=20)
+                         stderr=subprocess.PIPE, universal_newlines=True, timeout=10)
     if out.returncode != 0:
-        raise RuntimeError("rrdtool: %s" % out.stderr.strip())
+        raise RuntimeError("rrdtool: %s" % (out.stderr.strip() or out.stdout.strip() or "ukendt fejl"))
     lines = [l for l in out.stdout.splitlines() if l.strip()]
     names = lines[0].split()
     ts_s, vals = lines[1].split(":", 1)
@@ -112,20 +125,40 @@ _cache = {"t": 0, "v": None}
 _lock = threading.Lock()
 
 
+def _with_age(v):
+    now = time.time()
+    out = dict(v)
+    out["age"] = max(0, now - v["ts"])
+    out["dhw_age"] = max(0, now - v["dhw_ts"]) if v.get("dhw_ts") else None
+    return out
+
+
 def read_now(cfg, max_age=4):
-    """Laeser heater (+ evt. warmwasser). Cachet kort, saa mange browsere ikke spawner mange rrdtool-kald."""
+    """Laeser heater (+ varmt vand). Cachet kort, saa mange browsere ikke spawner mange rrdtool-kald.
+    Er filen laast (HT3 skriver til den, fx lige efter en installation), bruges de seneste kendte vaerdier,
+    og 'err' saettes, saa siden kan fortaelle det."""
     with _lock:
-        if _cache["v"] is not None and time.time() - _cache["t"] < max_age:
-            return _cache["v"]
-        ts, h = rrd_last(os.path.join(cfg["rrd_dir"], cfg["rrd_heater"]))
+        c = _cache["v"]
+        if c is not None and time.time() - _cache["t"] < max_age:
+            return _with_age(c)
+        try:
+            ts, h = rrd_last(os.path.join(cfg["rrd_dir"], cfg["rrd_heater"]))
+        except Exception as e:                                           # noqa
+            if c is None:
+                raise
+            c = dict(c)
+            c["err"] = str(e)
+            _cache.update(t=time.time(), v=c)
+            return _with_age(c)
         dhw_ts, dhw = None, {}
         try:
             dhw_ts, dhw = rrd_last(os.path.join(cfg["rrd_dir"], cfg["rrd_dhw"]))
         except Exception:
-            pass
-        v = {"ts": ts, "age": max(0, time.time() - ts), "heater": h, "dhw": dhw, "dhw_ts": dhw_ts}
+            if c is not None:                                            # laast/mangler: behold seneste kendte
+                dhw_ts, dhw = c.get("dhw_ts"), c.get("dhw", {})
+        v = {"ts": ts, "heater": h, "dhw": dhw, "dhw_ts": dhw_ts, "err": None}
         _cache.update(t=time.time(), v=v)
-        return v
+        return _with_age(v)
 
 
 def dhw_temp(dhw):
@@ -140,15 +173,25 @@ def dhw_temp(dhw):
 _hc_cache, _hc_lock = {}, threading.Lock()
 
 
+def _hc_out(v):
+    return {"n": v["n"], "ts": v["ts"], "age": max(0, time.time() - v["ts"]), "vals": v["vals"]}
+
+
 def read_hc(cfg, n, max_age=4):
     with _hc_lock:
         c = _hc_cache.get(n)
         if c and time.time() - c["t"] < max_age:
-            return c["v"]
-        ts, vals = rrd_last(os.path.join(cfg["rrd_dir"], cfg["rrd_hc_pattern"].format(n=n)))
-        v = {"n": n, "ts": ts, "age": max(0, time.time() - ts), "vals": vals}
+            return _hc_out(c["v"])
+        try:
+            ts, vals = rrd_last(os.path.join(cfg["rrd_dir"], cfg["rrd_hc_pattern"].format(n=n)))
+        except Exception:
+            if c:                                                        # laast: brug seneste kendte vaerdier
+                c["t"] = time.time()
+                return _hc_out(c["v"])
+            raise
+        v = {"n": n, "ts": ts, "vals": vals}
         _hc_cache[n] = {"t": time.time(), "v": v}
-        return v
+        return _hc_out(v)
 
 
 def api_hc(cfg):
@@ -158,7 +201,7 @@ def api_hc(cfg):
             circuits.append(read_hc(cfg, n))
         except Exception as e:                                           # noqa
             circuits.append({"n": n, "err": str(e), "vals": None})
-    return {"circuits": circuits}
+    return {"circuits": circuits, "stale_s": cfg["stale_s"]}
 
 
 # ---------------------------------------------------------------- egen database
@@ -196,11 +239,12 @@ def collector(cfg, stop):
                     room = hc1["vals"].get("T_ist_HK")
             except Exception:
                 pass
+            dhw_ok = n.get("dhw_age") is not None and n["dhw_age"] <= cfg["stale_s"]
             if n["age"] <= cfg["stale_s"]:                           # gem kun friske data
                 h = n["heater"]
                 for col in acc["avg"]:
                     if col == "dhw":
-                        v = dhw_temp(n["dhw"])
+                        v = dhw_temp(n["dhw"]) if dhw_ok else None
                     elif col == "room":
                         v = room if room else None                   # 0 / ukendt = ingen maaling
                     else:
@@ -466,7 +510,8 @@ def midnight():
 
 def api_now(cfg):
     n = read_now(cfg)
-    out = {"ts": n["ts"], "age": n["age"], "stale": n["age"] > cfg["stale_s"], "heater": n["heater"], "dhw": n["dhw"], "counters_today": {}}
+    out = {"ts": n["ts"], "age": n["age"], "stale": n["age"] > cfg["stale_s"], "stale_s": cfg["stale_s"],
+           "err": n.get("err"), "heater": n["heater"], "dhw": n["dhw"], "dhw_age": n["dhw_age"], "counters_today": {}}
     try:
         db = sqlite3.connect(cfg["db"], timeout=30)
         for col, fld in HIST:
@@ -498,19 +543,27 @@ def cmd_discover(cfg):
     try:
         n = read_now(cfg, 0)
     except Exception as e:
-        print("Fejl: %s\n-> tjek 'rrdtool' ('sudo apt-get install rrdtool') og rrd_dir i ht_dashboard.json" % e)
+        print("Fejl: %s" % e)
+        if "lock" in str(e).lower():
+            print("-> Filen er låst, mens HT3 skriver til den. Efter en (gen)installation kan det tage lang tid på en Pi 1 - vent og prøv igen.\n"
+                  "   Genstart ikke, kør ikke create_databases.py igen, og slet ingen filer i databasemappen.")
+        else:
+            print("-> tjek 'rrdtool' ('sudo apt-get install rrdtool') og rrd_dir i ht_dashboard.json")
         return 1
-    print("Kilde: %s\nSeneste opdatering: %s (%d sek siden)\n" % (p, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(n["ts"])), n["age"]))
-    print("heizgeraet:")
+    print("Kilde: %s\nSeneste opdatering: %s (%s siden)" % (p, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(n["ts"])), fmt_age(n["age"])))
+    if n["age"] > cfg["stale_s"]:
+        print("ADVARSEL: data er ikke friske (mere end %d sek. gamle). Tjek ht_proxy/ht_collgate og Pi'ens ur (timedatectl).\n"
+              "          Lige efter en (gen)installation eller en genstart kan det tage lang tid, før HT3 har indhentet tiden." % cfg["stale_s"])
+    print("\nheizgeraet:")
     for k, v in n["heater"].items():
         print("  %-20s %r" % (k, v))
-    print("\nwarmwasser (%s):" % cfg["rrd_dhw"])
+    print("\nwarmwasser (%s)%s:" % (cfg["rrd_dhw"], "  - %s siden" % fmt_age(n["dhw_age"]) if n.get("dhw_age") is not None else ""))
     for k, v in n["dhw"].items():
         print("  %-20s %r" % (k, v))
     print("\nVarmt vand-temperatur tolket som: %r" % dhw_temp(n["dhw"]))
     try:
         hc = read_hc(cfg, 1, 0)
-        print("\nFW120 heizkreis 1 (rumtemperatur T_ist_HK = %r):" % hc["vals"].get("T_ist_HK"))
+        print("\nFW120 heizkreis 1 - %s siden (rumtemperatur T_ist_HK = %r):" % (fmt_age(hc["age"]), hc["vals"].get("T_ist_HK")))
         for k, v in hc["vals"].items():
             print("  %-20s %r" % (k, v))
     except Exception as e:
@@ -540,10 +593,12 @@ header{display:flex;justify-content:space-between;align-items:center;gap:12px;fl
 .logo{width:40px;height:40px;border-radius:12px;background:linear-gradient(135deg,#f08c00,#e8590c);color:#fff;display:flex;align-items:center;justify-content:center;box-shadow:var(--sh)}
 h1{font-size:21px;line-height:1.1;margin:0;font-weight:700;letter-spacing:-.01em}
 .tag{font-size:12px;color:var(--mut);margin-top:2px}
-#upd{display:inline-flex;align-items:center;gap:8px;padding:6px 13px;border:1px solid var(--line);border-radius:999px;background:var(--card);font-size:13px;color:var(--mut);box-shadow:var(--sh)}
+#upd{display:inline-flex;flex-wrap:wrap;align-items:center;gap:2px 8px;max-width:100%;padding:6px 13px;border:1px solid var(--line);border-radius:999px;background:var(--card);font-size:13px;color:var(--mut);box-shadow:var(--sh)}
+#upd span{white-space:nowrap}
 #upd .live{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px rgba(47,158,68,.2);flex:none}
 #upd .live.old{background:var(--warn);box-shadow:0 0 0 3px rgba(232,89,12,.22)}
-.banner{background:#fff3bf;color:#5c4400;border:1px solid #f1c40f;border-radius:12px;padding:10px 14px;margin:0 0 14px;display:none}
+.banner{background:#fff3bf;color:#5c4400;border:1px solid #f1c40f;border-radius:12px;padding:11px 14px;margin:0 0 14px;display:none;font-size:14px;line-height:1.5}
+.banner b{display:block;margin-bottom:3px}
 /* faner */
 .mtabs{display:flex;gap:4px;border-bottom:1px solid var(--line)}
 .mtabs button{border:0;border-bottom:3px solid transparent;background:transparent;color:var(--mut);padding:10px 16px;font:inherit;font-weight:600;cursor:pointer;margin-bottom:-1px;border-radius:8px 8px 0 0}
@@ -576,13 +631,18 @@ h2{font-size:12.5px;text-transform:uppercase;letter-spacing:.09em;color:var(--mu
 .tt .lbl{min-width:0;hyphens:manual;overflow-wrap:break-word;line-height:1.25;font-size:11px;letter-spacing:.04em}
 .pills{display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;padding-top:10px}
 .pill{font-size:12px;font-weight:600;padding:3px 10px;border-radius:999px;border:1px solid var(--a);background:rgba(127,127,127,.10);background:color-mix(in srgb,var(--a) 13%,transparent);white-space:nowrap}
+/* forældede data (filen er ikke opdateret for nylig) */
+.old .val,.old .pill,.old .ib,.old .st-v,.old .lbl,.old .sub{opacity:.45}
+.old.tt::before{opacity:.3}
+.oldtag{display:inline-block;font-size:11.5px;font-weight:700;line-height:1.25;color:#c2410c;background:rgba(232,89,12,.12);border:1px solid rgba(232,89,12,.45);border-radius:12px;padding:3px 9px;max-width:100%}
+@media(prefers-color-scheme:dark){.oldtag{color:#ffa94d}}
 /* FW120 status */
 .stat{display:flex;align-items:center;gap:14px;padding:14px 16px}
 .stat.stt{background:var(--card);background:color-mix(in srgb,var(--a) 8%,var(--card));border-color:var(--line);border-color:color-mix(in srgb,var(--a) 38%,var(--line))}
 .st-b{min-width:0;flex:1}.st-top{display:flex;justify-content:space-between;align-items:center;gap:8px}
 .st-v{font-size:22px;font-weight:700;line-height:1.15;margin-top:2px}
 .code{font-size:11px;color:var(--mut);border:1px solid var(--line);border-radius:6px;padding:0 6px;white-space:nowrap}
-.st-auto{--a:#2f9e44}.st-man{--a:#e8590c}.lv-day{--a:#f59f00}.lv-night{--a:#5c6bc0}.lv-frost{--a:#15aabf}.st-unk{--a:#8895a7}.st-pon{--a:#2f9e44}.st-poff{--a:#8895a7}
+.st-auto{--a:#2f9e44}.st-man{--a:#e8590c}.lv-day{--a:#f59f00}.lv-night{--a:#5c6bc0}.lv-frost{--a:#15aabf}.st-unk{--a:#8895a7}.st-flame{--a:#e8590c}.st-poff{--a:#8895a7}
 /* drift */
 .chips{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:0 28px;padding:6px 16px}
 .it{display:flex;align-items:center;gap:10px;padding:10px 2px;font-size:14px;font-weight:600;border-bottom:1px solid var(--line)}
@@ -601,9 +661,9 @@ canvas{width:100%;height:260px;display:block;touch-action:pan-y}
 .tip b{display:block;margin-bottom:5px;font-size:12px}
 .tip div{display:flex;align-items:center;gap:8px;padding:2px 0}.tip i{width:9px;height:9px;border-radius:50%;flex:none}
 .tip .v{margin-left:auto;padding-left:14px;font-weight:700;font-variant-numeric:tabular-nums}
-.legend i.dash{background:none!important;border-top:3px dashed var(--lc);height:0;width:20px}
 .legend{display:flex;gap:8px 18px;flex-wrap:wrap;font-size:12.5px;color:var(--fg);margin-top:10px}
 .legend i{display:inline-block;width:18px;height:3px;margin-right:6px;vertical-align:middle;border-radius:2px}
+.legend i.dash{background:none!important;border-top:3px dashed var(--lc);height:0;width:20px}
 table{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
 td,th{padding:8px 4px;border-bottom:1px solid var(--line);text-align:left}tr:last-child td{border-bottom:0}
 th{color:var(--mut);font-size:11.5px;text-transform:uppercase;letter-spacing:.05em}td.r,th.r{text-align:right}
@@ -644,7 +704,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}de
 pre{background:rgba(127,127,127,.12);padding:10px;border-radius:10px;overflow:auto;font-size:12px;max-height:260px}
 @media(max-width:600px){
  main{padding:14px 12px 36px}.tg{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.tt .ib{width:26px;height:26px;border-radius:8px}.tt .ib svg{width:15px;height:15px}.tt .lbl{font-size:10.5px;letter-spacing:.04em;min-width:0}.tt-top{gap:6px}.statrow{grid-template-columns:1fr;gap:10px}
- .val{font-size:25px}.card{padding:12px 13px}.tt{padding-left:17px}.pill{font-size:11.5px;padding:2px 8px}
+ .oldtag{font-size:10.5px;padding:2px 7px}.val{font-size:25px}.card{padding:12px 13px}.tt{padding-left:17px}.pill{font-size:11.5px;padding:2px 8px}
  .seg{width:100%}.seg button{flex:1}.btn{flex:1 1 100%}.tl{gap:10px}.tl-t{font-size:20px}.hol{padding:12px 13px}.panel{padding:13px}canvas{height:230px}.sec{margin-top:22px}
 }
 </style></head><body><main>
@@ -693,10 +753,15 @@ const $=s=>document.querySelector(s);
 const f=(n,d=1)=>n==null?"\u2013":Number(n).toLocaleString("da-DK",{minimumFractionDigits:d,maximumFractionDigits:d});
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-async function j(u){const r=await fetch(u);if(!r.ok)throw new Error(u+" "+r.status);return r.json()}
+async function j(u){const r=await fetch(u);if(!r.ok){let m=u+" "+r.status;try{const b=await r.json();if(b&&b.error)m=b.error}catch(e){}throw new Error(m)}return r.json()}
 const on=v=>v!=null&&v>0;
 const has=v=>v!=null&&v!==0;          // en temperatur der er sat og ikke 0
-let rng="24h",H=null;
+let rng="24h",H=null,SS=300;           // SS = efter så mange sekunder regnes data for forældede
+/* alder i sekunder -> "12 sek.", "5 min.", "3 t. 20 min.", "1256 dage 4 t." */
+function fmtAge(s){s=Math.max(0,Math.round(s));if(s<90)return s+" sek.";if(s<7200)return Math.round(s/60)+" min.";
+ if(s<172800)return Math.floor(s/3600)+" t. "+Math.floor(s%3600/60)+" min.";return Math.floor(s/86400)+" dage "+Math.floor(s%86400/3600)+" t."}
+const isOld=a=>a!=null&&a>SS;
+const oldTag=a=>isOld(a)?`<span class="oldtag">forældet \u00b7 ${fmtAge(a)}</span>`:"";
 const IC={
  room:'<path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/>',
  flame:'<path d="M12 3c1 4 5 5 5 10a5 5 0 0 1-10 0c0-2 1-3 2-4 0 2 1 3 2 3 0-3-1-5 1-9z"/>',
@@ -715,10 +780,16 @@ function tile(l,v,u,sub){return `<div class="card"><div class="lbl">${l}</div><d
 function item(l,v,cls){return `<div class="it ${on(v)?"on":""}"><span class="dot ${cls||""} ${on(v)?"on":""}"></span><span>${l}</span><span class="it-s">${on(v)?"Aktiv":"Fra"}</span></div>`}
 /* varmtvands-felter der ikke vises: lagertemperatur (dublet af Ist) og max-grænse */
 const DHW_HIDE=k=>/speicher|setpoint_max/i.test(k);
+function showBanner(html){const b=$("#stale");if(html){b.innerHTML=html;b.style.display="block"}else b.style.display="none"}
 function render(n){
- const h=n.heater;
- $("#upd").innerHTML=`<span class="live${n.stale?" old":""}"></span><span>Opdateret ${new Date(n.ts*1000).toLocaleTimeString("da-DK")}</span><span style="opacity:.75">\u00b7 ${Math.round(n.age)} sek. siden</span>`;
- const b=$("#stale");if(n.stale){b.style.display="block";b.textContent="Data er ikke friske \u2013 sidste opdatering for "+Math.round(n.age/60)+" min. siden. Tjek at ht_proxy og ht_collgate kører."}else b.style.display="none";
+ const h=n.heater;SS=n.stale_s||SS;
+ const dt=new Date(n.ts*1000),when=n.age>43200?dt.toLocaleString("da-DK",{day:"numeric",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit"}):dt.toLocaleTimeString("da-DK");
+ $("#upd").innerHTML=`<span class="live${n.stale?" old":""}"></span><span>Opdateret ${when}</span><span style="opacity:.75">\u00b7 ${fmtAge(n.age)} siden</span>`;
+ let bn="";
+ if(n.stale)bn+=`<b>Data er ikke friske \u2013 sidste opdatering for ${fmtAge(n.age)} siden</b>Tjek at ht_proxy og ht_collgate kører. Er HT3 lige (gen)installeret, eller er Pi'en lige startet, kan det tage lang tid, før der kommer nye data (hos mig ca. en halv time på en Pi 1). Vent, og genstart ikke imens.`
+  +(n.age>86400?" Er tallet meget stort, så tjek også Pi'ens ur (<code>timedatectl</code>).":"");
+ if(n.err)bn+=(bn?"<br><br>":"")+`<b>Filen kan ikke læses lige nu</b>Den er sandsynligvis låst, mens HT3 skriver til den. Siden viser de seneste kendte værdier og prøver igen automatisk.`;
+ showBanner(bn);
  NOW=n;main();
  $("#chips").innerHTML=item("Flamme",h.V_brenner_flamme,"flame")+item("Brændermotor",h.V_brenner_motor)+item("Varmepumpe",h.V_heizungs_pumpe)+item("Ladepumpe (varmt vand)",h.V_speicher_pumpe)+item("Cirkulation",h.V_zirkula_pumpe);
  const pw=Math.max(0,Math.min(100,h.V_leistung||0));
@@ -782,56 +853,58 @@ function charts(){if(!H||$("#tab-graf").hidden)return;
  legend("#lg_p",[{c:"--c2",n:"Modulation %"},{c:"--c1",n:"Brænder aktiv (% af tiden)"}])}
 function tabs(){$("#tabs").innerHTML="";[["6h","6 timer"],["24h","24 timer"],["7d","7 dage"]].forEach(([k,l])=>{const b=document.createElement("button");b.textContent=l;b.className=k===rng?"on":"";b.onclick=()=>{rng=k;tabs();hist()};$("#tabs").appendChild(b)})}
 async function hist(){try{H=await j("api/history?range="+rng);charts()}catch(e){}}
-async function live(){try{render(await j("api/now"))}catch(e){$("#upd").textContent="Fejl: "+e.message}}
+async function live(){try{render(await j("api/now"))}catch(e){
+ $("#upd").innerHTML=`<span class="live old"></span><span>Ingen forbindelse til data</span>`;
+ showBanner(`<b>Kan ikke læse data lige nu</b>${esc(e.message)}<br>Er HT3 ved at skrive til databasen (fx lige efter en installation), er filen låst, og siden prøver automatisk igen. Tjek ellers at <code>rrdtool</code> er installeret, og at ht_proxy og ht_collgate kører.`)}}
 
 /* ---------------- Temperaturer + FW120 samlet ---------------- */
 let NOW=null,HCD=null;
 /* Tekster til status og niveau er afprøvet med FW120's drejeknap, ikke fra en officiel beskrivelse. */
 const HC_STATUS={1:["Manuel","drejeknap fast på dag, nat eller frost","st-man","hand"],2:["Auto","følger tidsprogram","st-auto","auto"]};
 const HC_NIVEAU={1:["Frostsikring","","lv-frost","snow"],2:["Nat","","lv-night","moon"],3:["Dag","","lv-day","sun"]};
-/* temperatur-flise: målt værdi stor, sat værdi(er) som farvet pille i samme boks (kun tallet) */
-function ttile(label,v,col,sats,ic){const pills=(sats||[]).filter(s=>s&&s[1]!=null&&s[1]!==0).map(s=>`<span class="pill" title="Sat værdi">${s[0]?s[0]+" ":""}${f(s[1])} \u00b0C</span>`).join("");
- return `<div class="card tt" style="--a:var(${col})"><div class="tt-top"><span class="lbl">${label}</span><span class="ib">${svg(ic)}</span></div><div class="val">${f(v)}${v!=null?` <small>\u00b0C</small>`:""}</div><div class="pills">${pills}</div></div>`}
-function stile(label,v,map){const m=map[v]||[f(v,0),"kode \u2013 betydning ikke bekræftet","st-unk","therm"];
- return `<div class="card stat stt ${m[2]}"><span class="ib lg">${svg(m[3],24)}</span><div class="st-b"><div class="st-top"><span class="lbl">${label}</span><span class="code">kode ${f(v,0)}</span></div><div class="st-v">${m[0]}</div>${m[1]?`<div class="sub">${m[1]}</div>`:""}</div></div>`}
-function pstile(label,v){const o=on(v);return `<div class="card stat stt ${o?"st-pon":"st-poff"}"><span class="ib lg">${svg("pump",24)}</span><div class="st-b"><div class="st-top"><span class="lbl">${label}</span></div><div class="st-v">${o?"Aktiv":"Fra"}</div><div class="sub">${o?"pumpen kører":"pumpen står stille"}</div></div></div>`}
+/* temperatur-flise: målt værdi stor, sat værdi(er) som farvet pille i samme boks (kun tallet). age = alder på filen; er den for gammel, nedtones boksen */
+function ttile(label,v,col,sats,ic,age,unit){const pills=(sats||[]).filter(s=>s&&s[1]!=null&&s[1]!==0).map(s=>`<span class="pill" title="Sat værdi">${s[0]?s[0]+" ":""}${f(s[1])} \u00b0C</span>`).join("");
+ return `<div class="card tt${isOld(age)?" old":""}" style="--a:var(${col})"><div class="tt-top"><span class="lbl">${label}</span><span class="ib">${svg(ic)}</span></div><div class="val">${f(v)}${v!=null?` <small>${unit||"\u00b0C"}</small>`:""}</div><div class="pills">${pills}${oldTag(age)}</div></div>`}
+function stile(label,v,map,age){const m=map[v]||[f(v,0),"kode \u2013 betydning ikke bekræftet","st-unk","therm"];
+ return `<div class="card stat stt ${m[2]}${isOld(age)?" old":""}"><span class="ib lg">${svg(m[3],24)}</span><div class="st-b"><div class="st-top"><span class="lbl">${label}</span><span class="code">kode ${f(v,0)}</span></div><div class="st-v">${m[0]}</div>${m[1]?`<div class="sub">${m[1]}</div>`:""}${isOld(age)?`<div style="margin-top:6px">${oldTag(age)}</div>`:""}</div></div>`}
+function ftile(label,v,age){const o=on(v);return `<div class="card stat stt ${o?"st-flame":"st-poff"}${isOld(age)?" old":""}"><span class="ib lg">${svg("flame",24)}</span><div class="st-b"><div class="st-top"><span class="lbl">${label}</span></div><div class="st-v">${o?"Aktiv":"Fra"}</div><div class="sub">${o?"flammen er tændt":"flammen er slukket"}</div>${isOld(age)?`<div style="margin-top:6px">${oldTag(age)}</div>`:""}</div></div>`}
 function main(){
  if(!NOW)return;
- const h=NOW.heater,d=NOW.dhw||{},C1="--c1",C2="--c2",C3="--c3",C4="--c4",C5="--c5";
+ const h=NOW.heater,d=NOW.dhw||{},ag=NOW.age,C1="--c1",C2="--c2",C3="--c3",C4="--c4",C5="--c5";
  const inUse=c=>c.vals&&Object.entries(c.vals).some(([k,v])=>(/^T_(soll|ist)_HK$/.test(k)||/flow_desired/.test(k))&&v),
-  circ=HCD?HCD.circuits:[],used=circ.filter(inUse),unused=circ.filter(c=>!inUse(c)).map(c=>c.n),multi=used.length>1;
+  circ=HCD?HCD.circuits:[],used=circ.filter(inUse),multi=used.length>1;
  let t="",st="";
  /* 1. udetemperatur (0,0 \u00b0C er en gyldig udetemperatur) */
- if(h.T_aussen!=null)t+=ttile("Udetemperatur",h.T_aussen,C4,[],"therm");
+ if(h.T_aussen!=null)t+=ttile("Udetemperatur",h.T_aussen,C4,[],"therm",ag);
  /* 2. rumtemperatur fra FW120 */
- used.forEach(c=>{const v=c.vals;if(has(v.T_ist_HK)||has(v.T_soll_HK))t+=ttile("Rumtemperatur"+(multi?" (kreds "+c.n+")":""),has(v.T_ist_HK)?v.T_ist_HK:null,C2,[["",v.T_soll_HK]],"room")});
- /* 3. fremløb: fyrets sat og FW120's sat (begge vises, med kilde, hvis de er forskellige) */
- const fw=used.length?(()=>{const v=used[0].vals,k=Object.keys(v).find(k=>/flow_desired/.test(k));return k?v[k]:null})():null;
+ used.forEach(c=>{const v=c.vals;if(has(v.T_ist_HK)||has(v.T_soll_HK))t+=ttile("Rumtemperatur"+(multi?" (kreds "+c.n+")":""),has(v.T_ist_HK)?v.T_ist_HK:null,C2,[["",v.T_soll_HK]],"room",c.age)});
+ /* 3. fremløb: fyrets sat og FW120's sat (begge vises, med kilde, hvis de er forskellige; forældet FW120-værdi vises ikke) */
+ const fw=used.length&&!isOld(used[0].age)?(()=>{const v=used[0].vals,k=Object.keys(v).find(k=>/flow_desired/.test(k));return k?v[k]:null})():null;
  if(h.T_vorlauf_ist!=null){const sats=[];if(h.T_vorlauf_soll!=null)sats.push(["",h.T_vorlauf_soll]);
   if(fw!=null&&fw!==0&&fw!==h.T_vorlauf_soll)sats.push(["",fw]);
   if(sats.length>1){sats[0][0]="fyr";sats[1][0]="FW120"}
-  t+=ttile("Fremløbs\u00adtemperatur",h.T_vorlauf_ist,C1,sats,"flame")}
- if(has(h.T_ruecklauf))t+=ttile("Retur",h.T_ruecklauf,C3,[],"therm");
- if(has(h.T_vorlauf_ist)&&has(h.T_ruecklauf))t+=`<div class="card tt" style="--a:var(${C3})"><div class="tt-top"><span class="lbl">\u0394T fremløb\u2013retur</span><span class="ib">${svg("diff")}</span></div><div class="val">${f(h.T_vorlauf_ist-h.T_ruecklauf)} <small>K</small></div><div class="pills"></div></div>`;
- if(has(h.T_mischer))t+=ttile("Blandeventil",h.T_mischer,C3,[],"therm");
- if(has(h.T_hyd_switch))t+=ttile("Hydr. vekselventil",h.T_hyd_switch,C3,[],"therm");
+  t+=ttile("Fremløbs\u00adtemperatur",h.T_vorlauf_ist,C1,sats,"flame",ag)}
+ if(has(h.T_ruecklauf))t+=ttile("Retur",h.T_ruecklauf,C3,[],"therm",ag);
+ if(has(h.T_vorlauf_ist)&&has(h.T_ruecklauf))t+=ttile("\u0394T fremløb\u2013retur",h.T_vorlauf_ist-h.T_ruecklauf,C3,[],"diff",ag,"K");
+ if(has(h.T_mischer))t+=ttile("Blandeventil",h.T_mischer,C3,[],"therm",ag);
+ if(has(h.T_hyd_switch))t+=ttile("Hydr. vekselventil",h.T_hyd_switch,C3,[],"therm",ag);
  /* 4. varmt vand: ist + sat i samme boks; speicher og setpoint_max skjules */
- const dk=Object.keys(d).filter(k=>k.startsWith("T_")&&!DHW_HIDE(k)),ist=dk.find(k=>/ist/i.test(k)),soll=dk.find(k=>/soll/i.test(k));
- if((ist&&has(d[ist]))||(soll&&has(d[soll])))t+=ttile("Varmt vand",ist&&has(d[ist])?d[ist]:null,C5,[["",soll?d[soll]:null]],"drop");
- dk.filter(k=>k!==ist&&k!==soll&&has(d[k])).forEach(k=>{t+=ttile("Varmt vand ("+esc(k.replace(/^T_/,"").toLowerCase())+")",d[k],C5,[],"drop")});
+ const dk=Object.keys(d).filter(k=>k.startsWith("T_")&&!DHW_HIDE(k)),ist=dk.find(k=>/ist/i.test(k)),soll=dk.find(k=>/soll/i.test(k)),da=NOW.dhw_age;
+ if((ist&&has(d[ist]))||(soll&&has(d[soll])))t+=ttile("Varmt vand",ist&&has(d[ist])?d[ist]:null,C5,[["",soll?d[soll]:null]],"drop",da);
+ dk.filter(k=>k!==ist&&k!==soll&&has(d[k])).forEach(k=>{t+=ttile("Varmt vand ("+esc(k.replace(/^T_/,"").toLowerCase())+")",d[k],C5,[],"drop",da)});
  /* FW120 status */
  used.forEach(c=>{const v=c.vals,sfx=multi?" (kreds "+c.n+")":"";
-  if(v.V_operation_status!=null)st+=stile("Driftsstatus"+sfx,v.V_operation_status,HC_STATUS);
-  if(v.V_tempera_niveau!=null)st+=stile("Temperaturniveau"+sfx,v.V_tempera_niveau,HC_NIVEAU);
-  if(v.V_hk_pumpe!=null)st+=pstile("Cirkulationspumpe"+sfx,v.V_hk_pumpe);
+  if(v.V_operation_status!=null)st+=stile("Driftsstatus"+sfx,v.V_operation_status,HC_STATUS,c.age);
+  if(v.V_tempera_niveau!=null)st+=stile("Temperaturniveau"+sfx,v.V_tempera_niveau,HC_NIVEAU,c.age);
   const flowK=Object.keys(v).find(k=>/flow_desired/.test(k)),
    known=new Set(["T_soll_HK","T_ist_HK","V_hk_pumpe","V_betriebs_art","V_tempera_niveau","V_operation_status",flowK]);
   Object.entries(v).filter(([k,x])=>!known.has(k)&&!/spare/i.test(k)&&x).forEach(([k,x])=>{t+=tile(esc(k),f(x,1),"","rå værdi")})});
+ if(h.V_brenner_flamme!=null)st+=ftile("Flamme",h.V_brenner_flamme,ag);   /* fyrets flamme (samme værdi som under Drift og status) */
  $("#temps").innerHTML=t||`<div class="card sub">Ingen temperaturer modtaget endnu.</div>`;
  $("#fwst").innerHTML=st;
  $("#hcnote").textContent=!HCD?"":(!used.length?"Ingen FW120-data modtaget"+(circ[0]&&circ[0].err?" ("+circ[0].err+")":"")+".":"");
 }
-function renderHC(d){HCD=d;main()}
+function renderHC(d){HCD=d;SS=d.stale_s||SS;main()}
 async function hcLive(){try{renderHC(await j("api/hc"))}catch(e){$("#hcnote").textContent="Fejl: "+e.message}}
 
 /* ---------------- FERIETILSTAND ---------------- */
@@ -844,9 +917,9 @@ async function post(body){
  const r=await fetch("api/control",{method:"POST",headers:{"Content-Type":"application/json","X-Pin":pin},body:JSON.stringify(body)});
  const t=await r.json().catch(()=>({error:"Ugyldigt svar"}));if(!r.ok)throw new Error(t.error||("Fejl "+r.status));return t}
 function showMsg(txt,cls){msgTxt=txt;msgCls=cls;const m=$("#msg");if(m){m.textContent=txt;m.className="msg "+cls}}
-/* hvad FW120 selv melder lige nu - bruges til at kontrollere at ferietilstanden er slået igennem */
+/* hvad FW120 selv melder lige nu - bruges til at kontrollere at ferietilstanden er slået igennem. Forældede data kan ikke bruges til kontrol. */
 function fwNow(){if(!HCD)return null;const c=HCD.circuits.find(c=>c.vals&&c.vals.V_tempera_niveau!=null);if(!c)return null;
- const v=c.vals,m=HC_NIVEAU[v.V_tempera_niveau];return{frost:v.V_tempera_niveau===1,txt:(m?m[0]:"niveau "+v.V_tempera_niveau)+(has(v.T_soll_HK)?" ("+f(v.T_soll_HK)+" \u00b0C)":"")}}
+ const v=c.vals,m=HC_NIVEAU[v.V_tempera_niveau];return{frost:v.V_tempera_niveau===1,stale:isOld(c.age),age:c.age,txt:(m?m[0]:"niveau "+v.V_tempera_niveau)+(has(v.T_soll_HK)?" ("+f(v.T_soll_HK)+" \u00b0C)":"")}}
 async function control(){
  try{C=await j("api/control_status")}catch(e){$("#ctl").textContent="Fejl: "+e.message;return}
  const el=$("#ctl");$("#hh").textContent="Ferietilstand ("+C.holiday_temp+" \u00b0C)";$("#hbadge").innerHTML="";
@@ -865,7 +938,8 @@ async function control(){
   h+=`<div class="hol${planned?" plan":""}"><div class="hol-h"><i></i>${planned?"Ferietilstand er planlagt":"Ferietilstand er aktiv"}</div>`
    +`<div class="tl"><div class="tl-p"><div class="lbl">${planned?"Starter":"Startet"}</div><div class="tl-d">${a.d}</div><div class="tl-t">${a.t}</div></div><div class="tl-l"></div>`
    +`<div class="tl-p"><div class="lbl">Slutter</div>${u?`<div class="tl-d">${u.d}</div><div class="tl-t">${u.t}</div>`:`<div class="tl-d">Ingen</div><div class="tl-t sm">afslut manuelt</div>`}</div></div>`
-   +(fw?`<div class="chk ${fw.frost?"ok":"wait"}"><span>${fw.frost?"\u2713":"\u2026"}</span>FW120 viser nu: <b>${esc(fw.txt)}</b>${fw.frost?"":" \u2013 ikke frostsikring endnu, det kan tage et par minutter"}</div>`:"")+`</div>`}
+   +(fw?(fw.stale?`<div class="chk wait"><span>\u2026</span>FW120-data er forældede (${fmtAge(fw.age)}) \u2013 kan ikke kontrollere, om frostsikringen er slået igennem</div>`
+     :`<div class="chk ${fw.frost?"ok":"wait"}"><span>${fw.frost?"\u2713":"\u2026"}</span>FW120 viser nu: <b>${esc(fw.txt)}</b>${fw.frost?"":" \u2013 ikke frostsikring endnu, det kan tage et par minutter"}</div>`):"")+`</div>`}
  /* 3. formular */
  h+=`<div class="panel"><div class="form">`
   +(hmode==="plan"?`<div class="fld"><label for="hstart">Start</label><input id="hstart" type="datetime-local" min="${min}" value="${esc(startVal)}"></div>`:"")

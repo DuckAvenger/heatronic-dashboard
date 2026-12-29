@@ -51,8 +51,9 @@ Dette projekt er privat og er ikke tilknyttet HT3's forfatter, Bosch eller Junke
 
 **Fanen Oversigt**
 - Temperaturer: udetemperatur, rumtemperatur, fremløbstemperatur og varmt vand. Den målte værdi står stort, og den indstillede værdi står som en farvet pille i samme boks. Retur, ΔT og blandeventil vises, hvis anlægget sender dem.
-- FW120-status: driftsstatus (Auto/Manuel), temperaturniveau (Dag/Nat/Frostsikring) og cirkulationspumpe.
+- Status: driftsstatus (Auto/Manuel) og temperaturniveau (Dag/Nat/Frostsikring) fra FW120 samt **flammen** (tændt/slukket) fra fyret.
 - Ferietilstand: **Start nu** eller **Planlæg start**, valgfrit sluttidspunkt og **Afslut**. Når ferietilstanden er aktiv, kontrollerer dashboardet, at FW120 faktisk viser frostsikring.
+- **Alder på data:** Er data gamle, vises et banner med alderen (fx "3 t. 20 min." eller "1256 dage"), og de berørte bokse bliver nedtonede med en mærkat. Se [Banneret "Data er ikke friske"](#banneret-data-er-ikke-friske).
 
 **Fanen Graf og drift**
 - Temperaturforløb for 6 timer, 24 timer eller 7 dage. Hver temperatur har sin egen farve, de indstillede værdier er stiplede, og en markør viser alle værdier på et valgt tidspunkt, når du holder musen eller fingeren over grafen.
@@ -80,6 +81,7 @@ Siden opdaterer sig selv hver 5. sekund og virker på mobil og i mørkt tema. Va
 | **rrdtool** (kommandolinjeprogrammet) | `sudo apt-get install rrdtool` |
 | **[hometop_HT3](https://github.com/norberts1/hometop_HT3)** installeret og kørende | `ht_proxy.py` og `ht_collgate.py` skal køre, og HT3 skal gemme i **RRD** (HT3's standard). Dashboardet bruger *ikke* SQLite-databasen |
 | Seriel port frigjort | Login-konsollen på den serielle port skal være slået fra, ellers kolliderer den med ht_piduino |
+| Rigtigt klokkeslæt | Pi'en skal kende tiden (NTP). En Raspberry Pi 1 har intet batteriur |
 
 Ingen pip-pakker, ingen Node.js og ingen internetadgang under kørsel.
 
@@ -130,11 +132,15 @@ Markøren viser værdierne for alle linjer på det tidspunkt, du peger på:
 
 ## Installation
 
-Der er syv trin. Trin 1 kan springes over, hvis HT3 allerede kører.
+Der er syv trin. Trin 1 kan springes over, hvis HT3 allerede kører og leverer friske data.
 
 ### 1. Installér og start hometop_HT3
 
-Følg installationsvejledningen i [HT3-projektets repository](https://github.com/norberts1/hometop_HT3), da den afhænger af dit kort og din Pi. I korte træk:
+Følg installationsvejledningen i [HT3-projektets repository](https://github.com/norberts1/hometop_HT3), da den afhænger af dit kort og din Pi. Rækkefølgen herunder er vigtig, især på en Pi 1:
+
+> **Alle genstarter skal ske, før du opretter databaserne og starter tjenesterne.** Genstarter du Pi'en, mens HT3 bygger sine databaser op for første gang, kan skrivningen blive afbrudt. Se [Banneret "Data er ikke friske"](#banneret-data-er-ikke-friske).
+
+**1a. Pakker, rettigheder og HT3**
 
 ```bash
 sudo apt-get update
@@ -143,23 +149,24 @@ sudo adduser "$USER" dialout
 git clone https://github.com/norberts1/hometop_HT3.git ~/hometop_HT3
 ```
 
-Frigør den serielle port (log ud og ind igen efter `adduser`):
+**1b. Frigør den serielle port og genstart nu**
 
 ```bash
 sudo raspi-config
 ```
 
-Vælg *Interface Options → Serial Port*, svar **Nej** til login shell over seriel og **Ja** til seriel hardware, og genstart. Følg derefter HT3's trin for opsætning og for at oprette databaserne.
+Vælg *Interface Options → Serial Port*, svar **Nej** til login shell over seriel og **Ja** til seriel hardware. Afslut, genstart Pi'en med `sudo reboot`, og log ind igen. Det er den **sidste genstart** i installationen.
 
-Kontrollér, at HT3 skriver friske data. Det andet tal må højst ligge et par minutter efter det første:
+**1c. Opret databaserne**
 
-```bash
-rrdtool lastupdate ~/hometop_HT3/HT3/sw/var/databases/HT3_db_rrd_heizgeraet.rrd | tail -1 | cut -d: -f1
-date +%s
-```
+Følg HT3's vejledning for opsætning og for at oprette databaserne (programmet `create_databases.py`). HT3 skal gemme i **RRD**, som er HT3's standard. Kør programmet i den `sw`-mappe, som `ht_proxy` og `ht_collgate` kommer til at starte fra, hos mig `~/hometop_HT3/HT3/sw`. Har du flere HT3-mapper på Pi'en (for eksempel en gammel kopi), så tjek, at du bruger den rigtige.
+
+Kør `create_databases.py` **kun én gang**. Kører du det igen, kan filerne blive oprettet forfra.
+
+**1d. Start `ht_proxy` og `ht_collgate`**
 
 <details>
-<summary>Start ht_proxy og ht_collgate automatisk (systemd)</summary>
+<summary>Start dem automatisk ved opstart (systemd)</summary>
 
 Spring over, hvis HT3 allerede starter ved opstart. Rækkefølgen er proxy først og derefter collgate. Stien `~/hometop_HT3/HT3/sw` skal passe til din installation.
 
@@ -204,6 +211,21 @@ sudo systemctl enable --now ht_proxy ht_collgate
 
 </details>
 
+**1e. Vent, til der er friske data**
+
+Lige efter at databaserne er oprettet, står RRD-filerne med et tidspunkt i fortiden (hos mig 22. juli 2023). Den første opdatering af hver fil skal indhente det hul. På en Pi 1 tog det hos mig **cirka en halv time**, og imens kan `rrdtool` svare `could not lock RRD`. **Genstart ikke, kør ikke `create_databases.py` igen, og slet ingen filer imens.**
+
+Tjek med denne kommando, som kun læser. Den er færdig, når `heizgeraet` får et nyt tidspunkt hvert minut:
+
+```bash
+D=~/hometop_HT3/HT3/sw/var/databases
+chk(){ r=$(timeout 20 rrdtool lastupdate "$1" 2>&1 | tail -1); case "$r" in ERROR*|"") echo "låst";; *) date -d "@${r%%:*}" '+%F %T';; esac; }
+date '+nu: %F %T'
+for f in heizgeraet heizkreis1 warmwasser; do printf '%-12s %s\n' $f "$(chk $D/HT3_db_rrd_$f.rrd)"; done
+```
+
+Gå først videre til trin 2, når `heizgeraet` har dagens tidspunkt.
+
 ### 2. Hent dashboardet
 
 ```bash
@@ -218,11 +240,11 @@ python3 --version    # skal være 3.7 eller nyere
 python3 ht_dashboard.py discover
 ```
 
-Kommandoen skriver de rå felter fra RRD-filerne og viser, om ferietilstand er slået til. Se efter, at *Seneste opdatering* er få sekunder gammel:
+Kommandoen skriver de rå felter fra RRD-filerne og alderen på dem og viser, om ferietilstand er slået til. Se efter, at *Seneste opdatering* er få sekunder gammel:
 
 ```text
 Kilde: /home/pi/hometop_HT3/HT3/sw/var/databases/HT3_db_rrd_heizgeraet.rrd
-Seneste opdatering: 2026-12-21 08:20:08 (3 sek siden)
+Seneste opdatering: 2026-12-21 08:20:08 (3 sek. siden)
 
 heizgeraet:
   T_vorlauf_soll       43.0
@@ -230,7 +252,7 @@ heizgeraet:
   ...
 ```
 
-Får du en fejl fra `rrdtool`, så se [Fejlfinding](#fejlfinding).
+Står der `ADVARSEL: data er ikke friske`, eller får du en fejl fra `rrdtool`, så se [Fejlfinding](#fejlfinding).
 
 ### 4. Opret konfiguration (valgfrit, men nødvendigt til ferietilstand)
 
@@ -335,7 +357,7 @@ Alle indstillinger har en standardværdi. Du behøver kun at skrive dem, du vil 
 | `hc_circuits` | `4` | Antal varmekredse, der slås op |
 | `db` | `ht_dashboard.sqlite` | Dashboardets egen historik |
 | `keep_days` | `60` | Hvor længe historik gemmes |
-| `stale_s` | `300` | Efter så mange sekunder vises "Data er ikke friske" |
+| `stale_s` | `300` | Efter så mange sekunder regnes en fil for forældet: banneret vises, og boksene nedtones |
 | `scheduler_s` | `30` | Hvor ofte en planlagt ferietilstand tjekkes |
 | `control_pin` | *(tom)* | PIN til ferietilstand. **Tom = ferietilstand er slået fra** |
 | `netclient` | `~/hometop_HT3/HT3/sw/ht_netclient.py` | Sti til HT3's kommandoprogram |
@@ -358,11 +380,20 @@ Alle indstillinger har en standardværdi. Du behøver kun at skrive dem, du vil 
 | Varmt vand | `warmwasser` | felter med `ist` og `soll` i navnet |
 | Driftsstatus | `heizkreis1` | `V_operation_status` |
 | Temperaturniveau | `heizkreis1` | `V_tempera_niveau` |
-| Cirkulationspumpe | `heizkreis1` | `V_hk_pumpe` |
-| Flamme, motor, pumper | `heizgeraet` | `V_brenner_flamme`, `V_brenner_motor`, `V_heizungs_pumpe`, `V_speicher_pumpe`, `V_zirkula_pumpe` |
+| Flamme (også på fanen Oversigt), motor, pumper | `heizgeraet` | `V_brenner_flamme`, `V_brenner_motor`, `V_heizungs_pumpe`, `V_speicher_pumpe`, `V_zirkula_pumpe` |
 | Modulation, tryk, tællere | `heizgeraet` | `V_leistung`, `V_pressure`, `C_*` |
 
-Felter uden værdi (`U` i RRD) skjules. Retur, blandeventil og lignende temperaturer skjules også, når værdien er 0. Udetemperaturen vises derimod ved 0,0 °C, fordi det er en gyldig udetemperatur.
+Felter uden værdi (`U` i RRD) skjules. Retur, blandeventil og lignende temperaturer skjules også, når værdien er 0. Udetemperaturen vises derimod ved 0,0 °C, fordi det er en gyldig udetemperatur. Filerne for solfanger (`solar`) og tid (`sysdatetime`) bruges ikke.
+
+### Friske og forældede data
+
+Dashboardet regner en fil for **forældet**, når dens sidste opdatering er mere end `stale_s` sekunder gammel (standard 300).
+
+- **Fyret** (`heizgeraet`) styrer banneret øverst, tidsmærket i hjørnet og Flamme-boksen.
+- **FW120-boksene** (rum-, status- og niveau-boksene fra `heizkreis1`) og **varmt vand** (`warmwasser`) nedtones hver for sig og viser alderen. Det betyder, at en boks ikke kan se frisk ud, selv om dens fil er gammel.
+- Ferietilstandens kontrol ("FW120 viser nu: Frostsikring ✓") bruges ikke, hvis FW120-data er forældede. Så står der, at kontrollen ikke kan udføres.
+- Er en fil **låst**, fordi HT3 skriver til den, bruger dashboardet de seneste kendte værdier og fortæller det i et banner.
+- Forældede værdier gemmes **ikke** i grafens historik.
 
 ### Hvad koderne betyder
 
@@ -407,8 +438,9 @@ Dashboardet er lavet til dit **lokale netværk**.
 
 | Symptom | Årsag og løsning |
 |---|---|
-| Banneret "Data er ikke friske" | RRD-filerne opdateres ikke. Tjek `systemctl status ht_proxy ht_collgate` og `journalctl -u ht_collgate -n 30 --no-pager`. Tjek også at ht_piduino sidder korrekt, og at den serielle konsol er slået fra |
-| `Fejl: rrdtool: …` | `rrdtool` er ikke installeret (`sudo apt-get install rrdtool`), eller `rrd_dir` peger på en forkert mappe. Kør `python3 ht_dashboard.py discover` |
+| Banneret "Data er ikke friske" | Se [næste afsnit](#banneret-data-er-ikke-friske). Lige efter en installation eller en genstart er det normalt og går over af sig selv |
+| "Filen kan ikke læses lige nu" eller `rrdtool: ERROR: could not lock RRD` | HT3 skriver til filen lige nu (normalt lige efter en installation). Dashboardet viser de seneste kendte værdier og prøver igen. Vent |
+| "Kan ikke læse data lige nu" | Dashboardet har ingen tidligere værdier at vise og kan ikke læse filen. Samme årsager som ovenfor, eller `rrdtool` mangler (`sudo apt-get install rrdtool`), eller `rrd_dir` peger på en forkert mappe. Kør `python3 ht_dashboard.py discover` |
 | Siden viser ingen FW120-bokse | `heizkreis1.rrd` mangler eller har ingen data. Tjek `rrdtool lastupdate …heizkreis1.rrd`. FW120 skal være tilsluttet bussen |
 | Rumtemperaturen viser en forkert værdi | `T_ist_HK` er FW120's egen føler. Sidder FW120 i selve fyret, viser den fyrets interne temperatur og ikke rumtemperaturen |
 | Ferietilstand er slået fra | `control_pin` er tom i `ht_dashboard.json`. Sæt en PIN og genstart tjenesten |
@@ -417,6 +449,43 @@ Dashboardet er lavet til dit **lokale netværk**.
 | Graferne er tomme | Historikken starter, første gang dashboardet kører, og gemmer ét punkt i minuttet |
 | Klokkeslæt er forkerte | Pi'ens tidszone er forkert: `sudo timedatectl set-timezone Europe/Copenhagen` |
 | Porten er optaget | Sæt `port` til en anden værdi i `ht_dashboard.json` |
+
+### Banneret "Data er ikke friske"
+
+![Banner og nedtonede bokse, når data er forældede](docs/screenshots/data-ikke-friske.png)
+
+Banneret betyder, at fyrets RRD-fil ikke er opdateret inden for `stale_s` sekunder. Tallet i banneret er filens alder. Følg listen nedefra og op:
+
+**1. Er tallet meget stort (år)?** Så er Pi'ens ur forkert, eller HT3's databaser er lige blevet oprettet på ny. Tjek uret:
+
+```bash
+timedatectl          # "System clock synchronized: yes" og rigtig dato
+```
+
+**2. Kører tjenesterne?**
+
+```bash
+systemctl status ht_proxy ht_collgate --no-pager | grep -E "●|Active"
+journalctl -u ht_collgate -n 30 --no-pager
+```
+
+Tjek også at ht_piduino sidder korrekt, og at den serielle konsol er slået fra.
+
+**3. Er HT3 lige installeret, eller er Pi'en lige genstartet?** Så er det formentlig HT3, der skal indhente tiden, og det kan tage lang tid på en Pi 1. Sådan så det ud hos mig efter en nyinstallation:
+
+- Alle RRD-filer stod med samme sidste opdatering (22. juli 2023, 06:16:40), og dashboardet viste "1256 dage" (omkring 1,8 millioner minutter).
+- `rrdtool lastupdate` svarede `could not lock RRD` på skift for hver fil, mens den blev opdateret. Filerne fik dagens tid én ad gangen, med flere minutter imellem.
+- Efter cirka en halv time fik `heizgeraet` et nyt tidspunkt hvert minut, og banneret forsvandt af sig selv. Pi'en var imens næsten fuldt belastet (`top` viste høj load og en `perl`-proces, som HT3 bruger til at skrive RRD-filerne).
+- Det er min tolkning, at den første opdatering af en ny fil skal springe fra det gamle starttidspunkt til nu, og at det er det, der tager tid. Det er ikke bekræftet i HT3's dokumentation.
+
+Det skal du gøre, mens HT3 arbejder:
+
+- **Vent.** Tjek med kommandoen i [trin 1e](#1-installér-og-start-hometop_ht3) hvert tiende minut.
+- **Genstart ikke Pi'en**, og stop ikke `ht_proxy` eller `ht_collgate`. En genstart midt i opbygningen kan afbryde en skrivning. Hos mig stoppede en midlertidig fil (`HT3_db_rrd_solar.rrd` efterfulgt af tilfældige tegn) lige før en genstart.
+- **Kør ikke `create_databases.py` igen**, og slet ingen filer i databasemappen. Det kan starte opbygningen forfra.
+- Du kan stoppe dashboardet imens (`sudo systemctl stop ht_dashboard`) for at skåne Pi'en. Dets egen historik i `ht_dashboard.sqlite` påvirkes ikke.
+
+Dashboardet gemmer ikke forældede værdier i grafen. Der kommer derfor et hul i grafen for perioden, men historikken før er intakt.
 
 ### `ht_proxy` går ned, når `ht_netclient` tilslutter
 
@@ -437,6 +506,7 @@ Hvis linjen er `for clientQueue in _ClientHandler._txqueue.items():`, så erstat
 - **Ingen gas- eller elforbrug.** De findes ikke på bussen.
 - Kun ferietilstand kan styres fra dashboardet. `ht_netclient` understøtter flere driftsarter og varmtvandsindstillinger, men de er ikke koblet på.
 - Tidsprogram, dag-/nattemperaturer og FW120's eget ferieprogram vises ikke, da de ikke findes i de felter, jeg har set.
+- Alderen tjekkes for fyret, FW120's varmekredse og varmt vand. Solfanger- og tidsfilerne indgår ikke.
 - Planlagt start og automatisk slut virker kun, mens dashboardet kører.
 - Alle tidspunkter er Pi'ens lokale tid.
 - Dashboardet er på dansk.

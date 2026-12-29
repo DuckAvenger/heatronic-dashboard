@@ -1,0 +1,8 @@
+# Lokal konfiguration (indeholder din PIN) og kørselsdata
+ht_dashboard.json
+ht_dashboard.sqlite
+ht_control_state.json
+ht_control.log
+*.tmp
+__pycache__/
+*.pyc
