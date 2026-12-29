@@ -7,6 +7,8 @@ Et lille webdashboard til en **Junkers/Bosch Heatronic**-varmekedel med **FW120*
 
 > **Bygger på [hometop_HT3](https://github.com/norberts1/hometop_HT3).** Dashboardet kan ikke bruges uden det projekt: HT3 læser busdata fra varmeanlægget og gemmer dem i RRD-filer, som dashboardet viser, og HT3's `ht_netclient.py` sender kommandoerne til ferietilstand. Se [Bygger på hometop_HT3](#bygger-på-hometop_ht3).
 
+> **Vil du bruge ferietilstand, så læs [trin 7a](#7-ret-ht_proxy-og-afprøv-ferietilstand-før-du-stoler-på-den).** `ht_proxy` kan i HT3's egen version holde op med at levere data, første gang `ht_netclient` tilslutter, og så kan hverken dashboardet eller du se, om en kommando er nået frem.
+
 - [Indledning](#indledning)
 - [Bygger på hometop_HT3](#bygger-på-hometop_ht3)
 - [Funktioner](#funktioner)
@@ -52,7 +54,8 @@ Dette projekt er privat og er ikke tilknyttet HT3's forfatter, Bosch eller Junke
 **Fanen Oversigt**
 - Temperaturer: udetemperatur, rumtemperatur, fremløbstemperatur og varmt vand. Den målte værdi står stort, og den indstillede værdi står som en farvet pille i samme boks. Retur, ΔT og blandeventil vises, hvis anlægget sender dem.
 - Status: driftsstatus (Auto/Manuel) og temperaturniveau (Dag/Nat/Frostsikring) fra FW120 samt **flammen** (tændt/slukket) fra fyret.
-- Ferietilstand: **Start nu** eller **Planlæg start**, valgfrit sluttidspunkt og **Afslut**. Varmen sættes på frostsikring, og **varmt vand kan sænkes samtidig** (et afkrydsningsfelt) og sættes tilbage ved slut. Når ferietilstanden er aktiv, kontrollerer dashboardet, at FW120 faktisk viser frostsikring.
+- Ferietilstand: **Start nu** eller **Planlæg start**, valgfrit sluttidspunkt og **Afslut**. Varmen sættes på frostsikring, og **varmt vand kan sænkes samtidig** (et afkrydsningsfelt) og sættes tilbage ved slut.
+- **Kontrol i stedet for tillid:** Dashboardet siger kun, at en kommando er *sendt*, og sammenligner derefter med FW120's egen melding: Frostsikring efter start og Auto efter afslutning. Mangler bekræftelsen, står der hvorfor, og du kan **sende afslutningen igen**. Stopper HT3's data omkring en kommando, får du en rød advarsel.
 - **Alder på data:** Er data gamle, vises et banner med alderen (fx "3 t. 20 min." eller "1256 dage"), og de berørte bokse bliver nedtonede med en mærkat. Se [Banneret "Data er ikke friske"](#banneret-data-er-ikke-friske).
 
 **Fanen Graf og drift**
@@ -82,6 +85,7 @@ Siden opdaterer sig selv hver 5. sekund og virker på mobil og i mørkt tema. Va
 | **[hometop_HT3](https://github.com/norberts1/hometop_HT3)** installeret og kørende | `ht_proxy.py` og `ht_collgate.py` skal køre, og HT3 skal gemme i **RRD** (HT3's standard). Dashboardet bruger *ikke* SQLite-databasen |
 | Seriel port frigjort | Login-konsollen på den serielle port skal være slået fra, ellers kolliderer den med ht_piduino |
 | Rigtigt klokkeslæt | Pi'en skal kende tiden (NTP). En Raspberry Pi 1 har intet batteriur |
+| Rettelse i `ht_proxy` (kun til ferietilstand) | Se [trin 7a](#7-ret-ht_proxy-og-afprøv-ferietilstand-før-du-stoler-på-den) |
 
 Ingen pip-pakker, ingen Node.js og ingen internetadgang under kørsel.
 
@@ -105,7 +109,7 @@ Billederne er taget af dashboardet med **eksempeldata** og viser opbygningen. Di
 
 ### Ferietilstand
 
-Aktiv, med frostsikring og sænket varmt vand. Kontrollinjen viser, at FW120 faktisk melder frostsikring:
+Aktiv, med frostsikring og sænket varmt vand. FW120 har meldt tilbage, at den står på frostsikring (✓). For varmt vand står der kun, at kommandoen er sendt, for det kan dashboardet ikke kontrollere:
 
 ![Ferietilstand er aktiv](docs/screenshots/ferietilstand-aktiv.png)
 
@@ -312,28 +316,76 @@ journalctl -u ht_dashboard -n 20 --no-pager
 
 Status skal vise `active (running)`. Planlagt start og automatisk slut på ferietilstanden virker kun, mens tjenesten kører.
 
-### 7. Afprøv ferietilstand, før du stoler på den
+### 7. Ret ht_proxy og afprøv ferietilstand, før du stoler på den
 
-Ferietilstand sender rigtige kommandoer til anlægget, så prøv dem først i terminalen. Programmet `ht_netclient.py` stiller et spørgsmål om regulatortype, som besvares med `n` for en FW120/FR100-regulator.
+Ferietilstand sender rigtige kommandoer til anlægget. Spring trinnet over, hvis du kun vil bruge dashboardet til at *se* data.
 
-**7a. Varme: frostsikring**
+**7a. Ret `ht_proxy` (nødvendigt, før du bruger `ht_netclient`)**
+
+I min installation holdt `ht_proxy` op med at levere data, da `ht_netclient` tilsluttede. Tråden `portread_Thread` stoppede med `RuntimeError: dictionary changed size during iteration` i `lib/ht_proxy_if.py`, mens tjenesten stadig stod som `active (running)`. Uden den rettelse kan dashboardet og du ikke se, om en kommando er nået frem, og ferietilstand kan ende med ikke at blive afsluttet. Rettelsen er lille og ligger kun i din lokale kopi af HT3.
+
+> **En ny installation eller opdatering af HT3 (`git clone`, `git pull`) fjerner rettelsen.** Gentag trinnet bagefter.
+
+Kommandoen retter **alle** steder, hvor `_txqueue.items()` bruges (hos mig to: linje 294 og 329 i `ht_proxy_if.py`), og kun hvis de står præcis, som jeg så dem. Den kan køres flere gange uden skade, og den laver kun sikkerhedskopien (`ht_proxy_if.py.bak`) første gang, så den oprindelige fil ikke overskrives. Jeg har ikke set resten af filen, så jeg kan ikke love, at der ikke er andre steder med samme fejl:
+
+```bash
+cd ~/hometop_HT3/HT3/sw/lib
+F=ht_proxy_if.py
+if grep -q "in _ClientHandler._txqueue.items()" "$F"; then
+  [ -f "$F.bak" ] || cp "$F" "$F.bak"
+  sed -i 's/in _ClientHandler\._txqueue\.items()/in list(_ClientHandler._txqueue.items())/' "$F"
+  python3 -m py_compile "$F" && echo "Rettet."
+  rm -rf __pycache__
+else
+  echo "Intet at rette (allerede rettet, eller linjen ser anderledes ud)."
+fi
+grep -n "_txqueue" "$F"
+```
+
+Kontrollér i udskriften, at der står `list(` på **hvert** sted med `.items()`. Hos mig var de øvrige forekomster af `_txqueue` en kommentar, oprettelse af køen og tilføjelse/fjernelse af en klient, og dem rørte jeg ikke.
+
+Genstart derefter tjenesterne, **proxy først**. Gør det kun, når HT3 leverer friske data (ikke midt i en nyinstallation, se [trin 1e](#1-installér-og-start-hometop_ht3)):
+
+```bash
+sudo systemctl restart ht_proxy
+sleep 5
+sudo systemctl restart ht_collgate
+```
+
+> **Der kan gå flere minutter, før data kommer tilbage.** Hos mig stod `heizgeraet` stille i cirka fire minutter efter en genstart, selv om begge tjenester stod som `active (running)` og loggen var tom, og så fik den pludselig friske data igen. Dæm dig, og tjek med kommandoen i [trin 1e](#1-installér-og-start-hometop_ht3), før du antager, at noget er galt. Læs ikke direkte fra den serielle port (`cat /dev/ttyAMA0`) for at "tjekke": `ht_proxy` har porten åben, og det viser ingenting.
+
+**Test, at rettelsen virker, uden at ændre noget.** Står FW120 allerede på Auto, ændrer `-b auto` ingenting, men den opretter den samme forbindelse som en rigtig kommando. Det er forbindelsen, der udløste fejlen. Vent, til data er friske igen, og kør:
+
+```bash
+cd ~/hometop_HT3/HT3/sw
+echo n | python3 ht_netclient.py -b auto
+sleep 60
+journalctl -u ht_proxy --since "-3min" --no-pager | grep -c Traceback   # skal være 0
+rrdtool lastupdate ~/hometop_HT3/HT3/sw/var/databases/HT3_db_rrd_heizgeraet.rrd | tail -1 | cut -d: -f1; date +%s
+```
+
+`0` og to tal med få sekunders forskel betyder, at rettelsen virker. Først derefter er det rimeligt at prøve en kommando, der ændrer varmen (trin 7b).
+
+**7b. Varme: frostsikring**
+
+Programmet `ht_netclient.py` stiller et spørgsmål om regulatortype, som besvares med `n` for en FW120/FR100-regulator. Programmet skriver sin hjælpetekst og afslutter uden fejlkode **uanset om noget blev sendt**, så resultatet ses først på dashboardet:
 
 ```bash
 cd ~/hometop_HT3/HT3/sw
 echo n | python3 ht_netclient.py -b frost
 ```
 
-Vent et par minutter, og se på dashboardet: **Temperaturniveau** skal skifte til *Frostsikring*, og rumtemperaturens indstillede værdi skal falde til frostsikringsværdien. Send derefter anlægget tilbage:
+Vent et par minutter, og se på dashboardet: **Temperaturniveau** skal skifte til *Frostsikring*, og rumtemperaturens indstillede værdi skal falde til frostsikringsværdien. **Tjek også, at tidsmærket øverst stadig opdateres.** Står det stille, så se [Fejlfinding](#data-stopper-efter-en-kommando). Send derefter anlægget tilbage:
 
 ```bash
 echo n | python3 ht_netclient.py -b auto
 ```
 
-**Driftsstatus** skal gå tilbage til *Auto*.
+**Driftsstatus** skal gå tilbage til *Auto*. Er du i tvivl, så drej drejeknappen på FW120 til Auto.
 
-**7b. Varmt vand (kun hvis du vil bruge det)**
+**7c. Varmt vand (kun hvis du vil bruge det)**
 
-Kommandoen `-dhw_temp` sætter varmtvandets temperatur til 15-60 °C. **Jeg har ikke kunnet bekræfte, at den virker på en FW120**, så prøv den af, og kontrollér på selve FW120's display, at temperaturen ændrer sig. Skift `15` og `50` ud med de værdier, du vil bruge:
+Kommandoen `-dhw_temp` sætter varmtvandets temperatur til 15-60 °C. **Jeg har ikke kunnet bekræfte, at den virker på en FW120**, og dashboardet kan ikke se resultatet, så kontrollér på selve FW120's display, at temperaturen ændrer sig. Skift `15` og `50` ud med de værdier, du vil bruge:
 
 ```bash
 echo n | python3 ht_netclient.py -dhw_temp 15
@@ -424,7 +476,6 @@ Dashboardet regner en fil for **forældet**, når dens sidste opdatering er mere
 
 - **Fyret** (`heizgeraet`) styrer banneret øverst, tidsmærket i hjørnet og Flamme-boksen.
 - **FW120-boksene** (rum-, status- og niveau-boksene fra `heizkreis1`) og **varmt vand** (`warmwasser`) nedtones hver for sig og viser alderen. Det betyder, at en boks ikke kan se frisk ud, selv om dens fil er gammel.
-- Ferietilstandens kontrol ("FW120 viser nu: Frostsikring ✓") bruges ikke, hvis FW120-data er forældede. Så står der, at kontrollen ikke kan udføres.
 - Er en fil **låst**, fordi HT3 skriver til den, bruger dashboardet de seneste kendte værdier og fortæller det i et banner.
 - Forældede værdier gemmes **ikke** i grafens historik.
 
@@ -455,15 +506,34 @@ Andre værdier vises som "kode N – betydning ikke bekræftet".
 - **Varmt vand** sænkes kun, hvis du har afkrydset "Sænk også varmt vand". Fluebenet vælges ved hver start, og valget gemmes sammen med ferietilstanden, så det er det samme valg, der gælder ved slut. Afkrydsningsfeltet vises kun, hvis varmt vand er slået til og sat korrekt op.
 - **Start nu** sender kommandoerne med det samme. Sluttidspunkt er valgfrit. Uden et sluttidspunkt står anlægget på frostsikring, til du trykker **Afslut**.
 - **Planlæg start** gemmer planen i `ht_control_state.json`. En baggrundstråd tjekker hvert 30. sekund, sender kommandoerne ved starttidspunktet og afslutter ved sluttidspunktet. Planen overlever en genstart af Pi'en.
-- **Rækkefølge og fejl:** Først varmen, derefter varmt vand.
-  - Fejler `-b frost` ved *Start nu*, sker der intet mere, og fejlen vises.
-  - Fejler kun varmtvandskommandoen ved start, står varmen på frostsikring. Du får en advarsel, og dashboardet prøver varmtvandet igen hvert `retry_s`. Boksen viser "endnu ikke sænket".
-  - Ved slut sættes varmen tilbage først. Fejler `-b auto`, ændres intet, og varmt vand røres ikke.
-  - Fejler tilbagestillingen af varmt vand ved slut, står varmen på automatik, men varmt vand er stadig sænket. Ferietilstanden vises som "Afslutter", og dashboardet prøver igen. **Tjek varmtvandet på FW120, hvis det varer ved.**
-- Er sluttidspunktet passeret, før en planlagt start er nået, ryddes planen uden at sende noget. **Annullér plan** sender heller ikke noget til anlægget.
 - Er dashboardet nede ved starttidspunktet, sendes kommandoerne først, når det kører igen.
-- Boksen "FW120 viser nu: Frostsikring ✓" er FW120's egen melding for **varmen**. Det kan tage et par minutter, før den skifter. For **varmt vand** kan dashboardet ikke kontrollere noget, så der står kun, at kommandoen er *sendt*.
+- Er sluttidspunktet passeret, før en planlagt start er nået, ryddes planen uden at sende noget. **Annullér plan** sender heller ikke noget til anlægget.
 - Alle sendte kommandoer logges i `ht_control.log`.
+
+#### Sendt er ikke det samme som modtaget
+
+`ht_netclient.py` skriver sin hjælpetekst og afslutter uden fejlkode, **også når intet er nået frem til anlægget**. Derfor siger dashboardet kun, at en kommando er *sendt* ("kommando sendt, ikke bekræftet af anlægget"), og kontrollerer bagefter mod FW120's egen melding:
+
+| Situation | Hvad dashboardet gør |
+|---|---|
+| Efter **Start** | "Venter på, at FW120 melder tilbage…", indtil der er en måling fra *efter* starten. Først derefter ✓ "FW120 viser nu: Frostsikring". En gammel måling giver ikke et falsk ✓ |
+| Efter **Afslut** | Et kort viser "Afslutning sendt kl. …" og venter på, at FW120 melder **Auto** (✓ "bekræftet kl. …") |
+| FW120 står stadig på Manuel mere end to minutter efter Afslut | Advarsel: "kommandoen ser ikke ud til at være modtaget", og knappen **Send afslutning igen** vises |
+| FW120-data er forældede, eller der kommer ingen ny måling | Advarsel om, at afslutningen ikke kan bekræftes, og knappen **Send afslutning igen** vises |
+| HT3 holdt op med at levere data omkring det tidspunkt, en kommando blev sendt | Rød advarsel øverst i ferietilstand-boksen, se [Data stopper efter en kommando](#data-stopper-efter-en-kommando) |
+
+**Send afslutning igen** sender `-b auto` og, hvis varmt vand blev sænket, også `-dhw_temp <dhw_normal_temp>` en gang til. Bekræftelsen vises i 30 minutter efter en vellykket afslutning.
+
+**Varmt vand kan ikke kontrolleres.** Feltet `T_soll` i varmtvandsfilen blandes af HT3 med andre sætpunkter, så dashboardet kan ikke se, om `-dhw_temp` virkede. Der står kun, at kommandoen er sendt. Kontrollér på FW120's display.
+
+#### Rækkefølge og fejl
+
+Først varmen, derefter varmt vand.
+
+- Fejler `-b frost` ved *Start nu*, sker der intet mere, og fejlen vises.
+- Fejler kun varmtvandskommandoen ved start, står varmen på frostsikring. Du får en advarsel, og dashboardet prøver varmtvandet igen hvert `retry_s`. Boksen viser "endnu ikke sænket".
+- Ved slut sættes varmen tilbage først. Fejler `-b auto`, ændres intet, og varmt vand røres ikke.
+- Fejler tilbagestillingen af varmt vand ved slut, står varmen på automatik, men varmt vand er stadig sænket. Ferietilstanden vises som "Afslutter", og dashboardet prøver igen. **Tjek varmtvandet på FW120, hvis det varer ved.**
 
 ## Sikkerhed
 
@@ -480,19 +550,43 @@ Dashboardet er lavet til dit **lokale netværk**.
 | Symptom | Årsag og løsning |
 |---|---|
 | Banneret "Data er ikke friske" | Se [næste afsnit](#banneret-data-er-ikke-friske). Lige efter en installation eller en genstart er det normalt og går over af sig selv |
+| Data stopper, efter jeg har sendt en kommando | Se [Data stopper efter en kommando](#data-stopper-efter-en-kommando) |
+| "Afslutning sendt", men FW120 står stadig på Manuel | Kommandoen er ikke nået frem. Tryk **Send afslutning igen**, eller drej FW120's drejeknap til Auto. Tjek derefter [Data stopper efter en kommando](#data-stopper-efter-en-kommando) |
 | "Filen kan ikke læses lige nu" eller `rrdtool: ERROR: could not lock RRD` | HT3 skriver til filen lige nu (normalt lige efter en installation). Dashboardet viser de seneste kendte værdier og prøver igen. Vent |
 | "Kan ikke læse data lige nu" | Dashboardet har ingen tidligere værdier at vise og kan ikke læse filen. Samme årsager som ovenfor, eller `rrdtool` mangler (`sudo apt-get install rrdtool`), eller `rrd_dir` peger på en forkert mappe. Kør `python3 ht_dashboard.py discover` |
 | Siden viser ingen FW120-bokse | `heizkreis1.rrd` mangler eller har ingen data. Tjek `rrdtool lastupdate …heizkreis1.rrd`. FW120 skal være tilsluttet bussen |
 | Rumtemperaturen viser en forkert værdi | `T_ist_HK` er FW120's egen føler. Sidder FW120 i selve fyret, viser den fyrets interne temperatur og ikke rumtemperaturen |
 | Ferietilstand er slået fra | `control_pin` er tom i `ht_dashboard.json`. Sæt en PIN og genstart tjenesten |
 | Afkrydsningsfeltet "Sænk også varmt vand" mangler | `holiday_dhw` er `false`, en af temperaturerne er uden for 15-60, eller en `holiday_dhw_…`-kommando mangler i `actions`. `python3 ht_dashboard.py discover` og `journalctl -u ht_dashboard` fortæller hvorfor |
-| "Varmt vand kunne IKKE sænkes" / "…sættes tilbage" | `ht_netclient -dhw_temp` fejlede. Se svaret under "Vis svar fra ht_netclient". Prøv kommandoen i terminalen (trin 7b). Dashboardet prøver igen hvert `retry_s`. Står varmtvandet forkert, så sæt det på FW120 eller med `echo n \| python3 ht_netclient.py -dhw_temp <grader>` |
+| "Varmt vand kunne IKKE sænkes" / "…sættes tilbage" | `ht_netclient -dhw_temp` fejlede. Se svaret under "Vis svar fra ht_netclient". Prøv kommandoen i terminalen (trin 7c). Dashboardet prøver igen hvert `retry_s`. Står varmtvandet forkert, så sæt det på FW120 eller med `echo n \| python3 ht_netclient.py -dhw_temp <grader>` |
 | Varmt vand har den forkerte temperatur efter ferien | `dhw_normal_temp` passer ikke til din normale indstilling. Ret den i `ht_dashboard.json`, genstart tjenesten, og sæt temperaturen rigtigt på FW120 |
 | "FEJL fra ht_netclient" | Sti til `ht_netclient.py` er forkert (`netclient`), eller `ht_proxy` kører ikke. `ht_netclient.py` skriver sin hjælpetekst ved hver kørsel, så et langt svar er normalt |
-| Kommandoen virker ikke, og FW120 ændrer sig ikke | Vent 2-3 minutter. Hjælper det ikke, så test kommandoen i terminalen (trin 7). HT3's forfatter nævner, at regulatorens type og fremstillingsdato afgør, om styring er mulig, og en bruger med en anden regulator kunne ikke ændre noget via `ht_netclient` ([forum](https://forum.fhem.de/index.php?topic=19445.255)) |
+| Kommandoen virker ikke, og FW120 ændrer sig ikke | Vent 2-3 minutter. Hjælper det ikke, så test kommandoen i terminalen (trin 7b). HT3's forfatter nævner, at regulatorens type og fremstillingsdato afgør, om styring er mulig, og en bruger med en anden regulator kunne ikke ændre noget via `ht_netclient` ([forum](https://forum.fhem.de/index.php?topic=19445.255)) |
 | Graferne er tomme | Historikken starter, første gang dashboardet kører, og gemmer ét punkt i minuttet |
 | Klokkeslæt er forkerte | Pi'ens tidszone er forkert: `sudo timedatectl set-timezone Europe/Copenhagen` |
 | Porten er optaget | Sæt `port` til en anden værdi i `ht_dashboard.json` |
+
+### Data stopper efter en kommando
+
+![Rød advarsel og nedtonede bokse, når HT3's data stopper omkring en kommando](docs/screenshots/ht3-stoppet.png)
+
+Billedet viser det, jeg selv oplevede: tidsmærket øverst stod stille, boksene blev nedtonede ("forældet · 6 min."), og FW120 viste stadig Manuel/Frostsikring, fordi det var **gamle tal**. Dashboardet siger nu tydeligt, at det ikke kan se, om en kommando nåede frem.
+
+**Hvis du er i tvivl om varmen: drej drejeknappen på FW120 til Auto.** Så er varmen sikret, uanset hvad HT3 gør. Tjek derefter varmtvandsindstillingen på FW120's display.
+
+Mulig årsag, som jeg kender fra min installation: `ht_proxy` holdt op med at læse busdata, da `ht_netclient` tilsluttede (se [trin 7a](#7-ret-ht_proxy-og-afprøv-ferietilstand-før-du-stoler-på-den)). Se efter i loggen. Kommandoen ændrer ingenting:
+
+```bash
+systemctl status ht_proxy ht_collgate --no-pager | grep -E "●|Active"
+journalctl -u ht_proxy --since "1 hour ago" --no-pager | grep -B3 -A12 Traceback
+grep -n "_txqueue.items()" ~/hometop_HT3/HT3/sw/lib/ht_proxy_if.py   # hver linje skal indeholde list(
+```
+
+- Står der `RuntimeError: dictionary changed size during iteration`, eller mangler `list(` i en af linjerne fra `grep` (hos mig var der to), så følg [trin 7a](#7-ret-ht_proxy-og-afprøv-ferietilstand-før-du-stoler-på-den) og genstart tjenesterne (proxy først). Efter genstarten kan der gå flere minutter, før data kommer tilbage.
+- Er der ingen `Traceback`, kan årsagen være en anden, for eksempel at Pi'en er overbelastet. Tjek `uptime` og `top`, og vent et par minutter.
+- Kommer der friske data igen, så tryk **Send afslutning igen**, hvis ferietilstanden skulle være slut, og kontrollér, at FW120 går på Auto.
+
+Dashboardet viser den røde advarsel, når HT3's sidste opdatering ligger inden for få minutter af en sendt kommando, og der siden ikke er kommet nye data.
 
 ### Banneret "Data er ikke friske"
 
@@ -531,22 +625,12 @@ Det skal du gøre, mens HT3 arbejder:
 
 Dashboardet gemmer ikke forældede værdier i grafen. Der kommer derfor et hul i grafen for perioden, men historikken før er intakt.
 
-### `ht_proxy` går ned, når `ht_netclient` tilslutter
-
-I min installation stoppede tråden `portread_Thread` i `ht_proxy` med `RuntimeError: dictionary changed size during iteration` i `lib/ht_proxy_if.py`, da `ht_netclient` tilsluttede. Tjenesten stod stadig som `active (running)`. Jeg rettede det ved at løbe over en kopi af klientlisten. Tjek først, at linjen er den samme hos dig (linjenummeret kan afvige):
-
-```bash
-cd ~/hometop_HT3/HT3/sw/lib
-cp ht_proxy_if.py ht_proxy_if.py.bak
-grep -n "_txqueue.items()" ht_proxy_if.py
-```
-
-Hvis linjen er `for clientQueue in _ClientHandler._txqueue.items():`, så erstat `_txqueue.items()` med `list(_ClientHandler._txqueue.items())` og genstart `ht_proxy` og `ht_collgate`. Ændringen ligger kun i din lokale kopi af HT3, så et senere `git pull` i HT3 kan give en konflikt.
-
 ## Kendte begrænsninger
 
 - Afprøvet med **én** kombination: Heatronic 3, FW120 (kreds 1), ht_piduino og Raspberry Pi 1 Model B. Andre regulatorer kan sende andre felter eller kan ikke styres via `ht_netclient`.
-- **Varmt vand i ferietilstand (`-dhw_temp`) er ikke afprøvet på en FW120.** Kommandoen findes i `ht_netclient`'s hjælp med et område på 15-60 °C, men jeg har ikke bekræftet, hvad den gør på regulatoren. Test den (trin 7b), før du bruger den.
+- **`ht_netclient` bekræfter ikke, at en kommando er nået frem.** Dashboardet sammenligner derfor med FW120's egen melding (se [Sendt er ikke det samme som modtaget](#sendt-er-ikke-det-samme-som-modtaget)). Stopper HT3's data omkring kommandoen, kan det ikke bekræftes, og du skal selv kontrollere varmen på FW120.
+- **Rettelsen til `ht_proxy` (trin 7a) ligger uden for dette projekt** og forsvinder ved en ny installation eller opdatering af HT3. Hos mig var der to steder med fejlen (linje 294 og 329), og trin 7a retter begge. Jeg har ikke set resten af `ht_proxy_if.py` og kan ikke love, at der ikke er flere.
+- **Varmt vand i ferietilstand (`-dhw_temp`) er ikke afprøvet på en FW120.** Kommandoen findes i `ht_netclient`'s hjælp med et område på 15-60 °C, men jeg har ikke bekræftet, hvad den gør på regulatoren. Test den (trin 7c), før du bruger den.
 - Dashboardet kan **ikke kontrollere**, at varmtvandstemperaturen er ændret. Feltet `T_soll` i varmtvandsfilen blandes af HT3 med andre sætpunkter og kan skifte værdi uden sammenhæng med din indstilling. Kontrollér på FW120's display.
 - Tilbagestillingen af varmt vand bruger `dhw_normal_temp` fra konfigurationen. Dashboardet læser ikke din oprindelige indstilling fra anlægget. Er `dhw_normal_temp` forkert, får du en forkert temperatur efter ferien.
 - Er dashboardets tilstandsfil (`ht_control_state.json`) slettet, mens ferietilstanden var aktiv, ved dashboardet ikke, at varmt vand blev sænket, og *Afslut* sender kun `-b auto`. Sæt så varmt vand tilbage på FW120.
