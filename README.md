@@ -1,6 +1,6 @@
 # Heatronic Dashboard
 
-Et lille webdashboard til en **Junkers/Bosch Heatronic**-varmekedel med **FW120**-regulator, bygget oven på [hometop_HT3](https://github.com/norberts1/hometop_HT3) og kørende på en Raspberry Pi. Det viser temperaturer, drift og FW120's status på telefon og computer og kan sætte anlægget i **ferietilstand** (frostsikring) med det samme eller på et planlagt tidspunkt.
+Et lille webdashboard til en **Junkers/Bosch Heatronic**-varmekedel med **FW120**-regulator, bygget oven på [hometop_HT3](https://github.com/norberts1/hometop_HT3) og kørende på en Raspberry Pi. Det viser temperaturer, drift og FW120's status på telefon og computer og kan sætte anlægget i **ferietilstand** (frostsikring og lavere varmtvandstemperatur) med det samme eller på et planlagt tidspunkt.
 
 [![Licens: GPL-3.0](https://img.shields.io/badge/licens-GPL--3.0-blue.svg)](LICENSE)
 [![Bygger på hometop_HT3](https://img.shields.io/badge/bygger%20p%C3%A5-hometop__HT3-orange.svg)](https://github.com/norberts1/hometop_HT3)
@@ -40,7 +40,7 @@ Sådan bruger dashboardet HT3:
 |---|---|
 | `ht_proxy.py` | Læser den serielle port og leverer rå busdata |
 | `ht_collgate.py` | Dekoder busdata og gemmer dem i RRD-filer, som dashboardet læser |
-| `ht_netclient.py` | Sender `-b frost` og `-b auto` til anlægget (ferietilstand) |
+| `ht_netclient.py` | Sender `-b frost` og `-b auto` til anlægget (ferietilstand) og `-dhw_temp` til varmt vand |
 | ht_piduino / ht_pitiny | Kort, der kan både modtage og sende på bussen. HT3's README beskriver dem og de øvrige kort |
 
 Dashboardet har **samme licens som HT3 (GPL-3.0)**. Det **indeholder ikke HT3's kode** og ændrer den ikke. Det læser kun de filer, HT3 skriver, og kalder `rrdtool` og `ht_netclient.py` som selvstændige programmer. Al hjælp til hardware, installation og selve kommunikationen med anlægget finder du i HT3's egen dokumentation og forum.
@@ -52,7 +52,7 @@ Dette projekt er privat og er ikke tilknyttet HT3's forfatter, Bosch eller Junke
 **Fanen Oversigt**
 - Temperaturer: udetemperatur, rumtemperatur, fremløbstemperatur og varmt vand. Den målte værdi står stort, og den indstillede værdi står som en farvet pille i samme boks. Retur, ΔT og blandeventil vises, hvis anlægget sender dem.
 - Status: driftsstatus (Auto/Manuel) og temperaturniveau (Dag/Nat/Frostsikring) fra FW120 samt **flammen** (tændt/slukket) fra fyret.
-- Ferietilstand: **Start nu** eller **Planlæg start**, valgfrit sluttidspunkt og **Afslut**. Når ferietilstanden er aktiv, kontrollerer dashboardet, at FW120 faktisk viser frostsikring.
+- Ferietilstand: **Start nu** eller **Planlæg start**, valgfrit sluttidspunkt og **Afslut**. Varmen sættes på frostsikring, og **varmt vand kan sænkes samtidig** (et afkrydsningsfelt) og sættes tilbage ved slut. Når ferietilstanden er aktiv, kontrollerer dashboardet, at FW120 faktisk viser frostsikring.
 - **Alder på data:** Er data gamle, vises et banner med alderen (fx "3 t. 20 min." eller "1256 dage"), og de berørte bokse bliver nedtonede med en mærkat. Se [Banneret "Data er ikke friske"](#banneret-data-er-ikke-friske).
 
 **Fanen Graf og drift**
@@ -101,11 +101,11 @@ Billederne er taget af dashboardet med **eksempeldata** og viser opbygningen. Di
 
 ### Oversigt
 
-![Oversigt med temperaturer, FW120-status og ferietilstand](docs/screenshots/oversigt.png)
+![Oversigt med temperaturer, status og ferietilstand](docs/screenshots/oversigt.png)
 
 ### Ferietilstand
 
-Aktiv, med kontrol af, at FW120 viser frostsikring:
+Aktiv, med frostsikring og sænket varmt vand. Kontrollinjen viser, at FW120 faktisk melder frostsikring:
 
 ![Ferietilstand er aktiv](docs/screenshots/ferietilstand-aktiv.png)
 
@@ -125,8 +125,9 @@ Markøren viser værdierne for alle linjer på det tidspunkt, du peger på:
 
 <table>
   <tr>
-    <td><img src="docs/screenshots/mobil-lys.png" alt="Mobilvisning, lyst tema" width="300"></td>
-    <td><img src="docs/screenshots/mobil-moerk.png" alt="Mobilvisning, mørkt tema" width="300"></td>
+    <td><img src="docs/screenshots/mobil-lys.png" alt="Mobilvisning, lyst tema" width="260"></td>
+    <td><img src="docs/screenshots/mobil-moerk.png" alt="Mobilvisning, mørkt tema" width="260"></td>
+    <td><img src="docs/screenshots/mobil-ferietilstand.png" alt="Ferietilstand på mobil" width="260"></td>
   </tr>
 </table>
 
@@ -262,12 +263,13 @@ nano ht_dashboard.json
 chmod 600 ht_dashboard.json
 ```
 
-Sæt en PIN, hvis du vil bruge ferietilstand:
+Sæt en PIN, hvis du vil bruge ferietilstand. Er din normale varmtvandstemperatur ikke 50 °C, så sæt også `dhw_normal_temp`, ellers sættes varmt vand tilbage til 50 °C efter ferien:
 
 ```json
 {
   "port": 8081,
-  "control_pin": "vælg-en-pin"
+  "control_pin": "vælg-en-pin",
+  "dhw_normal_temp": 50
 }
 ```
 
@@ -312,7 +314,9 @@ Status skal vise `active (running)`. Planlagt start og automatisk slut på ferie
 
 ### 7. Afprøv ferietilstand, før du stoler på den
 
-Ferietilstand sender rigtige kommandoer til anlægget, så prøv den først i terminalen. Programmet `ht_netclient.py` stiller et spørgsmål om regulatortype, som besvares med `n` for en FW120/FR100-regulator:
+Ferietilstand sender rigtige kommandoer til anlægget, så prøv dem først i terminalen. Programmet `ht_netclient.py` stiller et spørgsmål om regulatortype, som besvares med `n` for en FW120/FR100-regulator.
+
+**7a. Varme: frostsikring**
 
 ```bash
 cd ~/hometop_HT3/HT3/sw
@@ -325,7 +329,19 @@ Vent et par minutter, og se på dashboardet: **Temperaturniveau** skal skifte ti
 echo n | python3 ht_netclient.py -b auto
 ```
 
-**Driftsstatus** skal gå tilbage til *Auto*. Virker begge, kan du bruge knapperne i dashboardet.
+**Driftsstatus** skal gå tilbage til *Auto*.
+
+**7b. Varmt vand (kun hvis du vil bruge det)**
+
+Kommandoen `-dhw_temp` sætter varmtvandets temperatur til 15-60 °C. **Jeg har ikke kunnet bekræfte, at den virker på en FW120**, så prøv den af, og kontrollér på selve FW120's display, at temperaturen ændrer sig. Skift `15` og `50` ud med de værdier, du vil bruge:
+
+```bash
+echo n | python3 ht_netclient.py -dhw_temp 15
+# kontrollér på FW120's display, og at varmtvandet ikke bliver ved med at blive varmet op
+echo n | python3 ht_netclient.py -dhw_temp 50
+```
+
+Afslut altid med at sætte varmt vand tilbage til din normale temperatur. Virker kommandoen ikke, så slå varmt vand fra i ferietilstand med `"holiday_dhw": false` i `ht_dashboard.json`. Frostsikring af varmen virker så stadig.
 
 ### Opdatering og afinstallation
 
@@ -359,12 +375,29 @@ Alle indstillinger har en standardværdi. Du behøver kun at skrive dem, du vil 
 | `keep_days` | `60` | Hvor længe historik gemmes |
 | `stale_s` | `300` | Efter så mange sekunder regnes en fil for forældet: banneret vises, og boksene nedtones |
 | `scheduler_s` | `30` | Hvor ofte en planlagt ferietilstand tjekkes |
+| `retry_s` | `300` | Hvor længe der går, før en fejlet kommando prøves igen |
 | `control_pin` | *(tom)* | PIN til ferietilstand. **Tom = ferietilstand er slået fra** |
 | `netclient` | `~/hometop_HT3/HT3/sw/ht_netclient.py` | Sti til HT3's kommandoprogram |
 | `netclient_stdin` | `"n\n"` | Svar på regulator-spørgsmålet |
 | `netclient_timeout_s` | `30` | Tidsgrænse for en kommando |
 | `holiday_temp` | `15` | **Kun visning** af frostsikringens temperatur. Selve temperaturen er indstillet på FW120 |
-| `actions` | `-b frost` / `-b auto` | Kommandoerne bag *Start* og *Afslut* |
+| `holiday_dhw` | `true` | `false` = varmt vand indgår slet ikke i ferietilstand (afkrydsningsfeltet vises ikke) |
+| `holiday_dhw_temp` | `15` | Varmtvandstemperatur under ferien, 15-60 °C |
+| `dhw_normal_temp` | `50` | Varmtvandstemperatur, der sættes tilbage ved slut, 15-60 °C. **Skal passe til din normale temperatur** |
+| `actions` | se nedenfor | Kommandoerne bag *Start* og *Afslut* |
+
+Standardværdien for `actions`:
+
+```json
+{
+  "holiday_on":      [["-b", "frost"]],
+  "holiday_off":     [["-b", "auto"]],
+  "holiday_dhw_on":  [["-dhw_temp", "{dhw_holiday}"]],
+  "holiday_dhw_off": [["-dhw_temp", "{dhw_normal}"]]
+}
+```
+
+`{dhw_holiday}` og `{dhw_normal}` erstattes af de to temperaturer ovenfor, afrundet til hele grader. Er en af dem uden for 15-60, eller mangler en af `holiday_dhw_…`-kommandoerne, er varmt vand utilgængeligt i ferietilstand, og dashboardet siger hvorfor. Frostsikring af varmen virker uændret.
 
 ## Sådan virker det
 
@@ -413,15 +446,23 @@ Andre værdier vises som "kode N – betydning ikke bekræftet".
 
 | Handling | Kommando til anlægget |
 |---|---|
-| Start | `ht_netclient.py -b frost` (FW120 går på frostsikring) |
-| Afslut | `ht_netclient.py -b auto` (FW120 følger tidsprogram igen) |
+| Start, varme | `ht_netclient.py -b frost` (FW120 går på frostsikring) |
+| Start, varmt vand (hvis afkrydset) | `ht_netclient.py -dhw_temp <holiday_dhw_temp>` |
+| Afslut, varme | `ht_netclient.py -b auto` (FW120 følger tidsprogram igen) |
+| Afslut, varmt vand (hvis det blev sænket) | `ht_netclient.py -dhw_temp <dhw_normal_temp>` |
 
-- Dashboardet **ændrer ikke temperaturen**. Frostsikringens temperatur er indstillet på selve FW120, og `holiday_temp` er kun en tekst i dashboardet.
-- **Start nu** sender kommandoen med det samme. Sluttidspunkt er valgfrit. Uden et sluttidspunkt står anlægget på frostsikring, til du trykker **Afslut**.
-- **Planlæg start** gemmer planen i `ht_control_state.json`. En baggrundstråd tjekker hvert 30. sekund, sender `-b frost` ved starttidspunktet og `-b auto` ved sluttidspunktet. Planen overlever en genstart af Pi'en.
-- Fejler en **planlagt** kommando, prøver dashboardet igen efter 5 minutter. Er dashboardet nede ved starttidspunktet, sendes kommandoen først, når det kører igen. Fejler *Start nu* eller *Afslut*, vises fejlen, og du kan trykke igen.
+- Dashboardet **ændrer ikke varmens frostsikringstemperatur**. Den er indstillet på selve FW120, og `holiday_temp` er kun en tekst i dashboardet.
+- **Varmt vand** sænkes kun, hvis du har afkrydset "Sænk også varmt vand". Fluebenet vælges ved hver start, og valget gemmes sammen med ferietilstanden, så det er det samme valg, der gælder ved slut. Afkrydsningsfeltet vises kun, hvis varmt vand er slået til og sat korrekt op.
+- **Start nu** sender kommandoerne med det samme. Sluttidspunkt er valgfrit. Uden et sluttidspunkt står anlægget på frostsikring, til du trykker **Afslut**.
+- **Planlæg start** gemmer planen i `ht_control_state.json`. En baggrundstråd tjekker hvert 30. sekund, sender kommandoerne ved starttidspunktet og afslutter ved sluttidspunktet. Planen overlever en genstart af Pi'en.
+- **Rækkefølge og fejl:** Først varmen, derefter varmt vand.
+  - Fejler `-b frost` ved *Start nu*, sker der intet mere, og fejlen vises.
+  - Fejler kun varmtvandskommandoen ved start, står varmen på frostsikring. Du får en advarsel, og dashboardet prøver varmtvandet igen hvert `retry_s`. Boksen viser "endnu ikke sænket".
+  - Ved slut sættes varmen tilbage først. Fejler `-b auto`, ændres intet, og varmt vand røres ikke.
+  - Fejler tilbagestillingen af varmt vand ved slut, står varmen på automatik, men varmt vand er stadig sænket. Ferietilstanden vises som "Afslutter", og dashboardet prøver igen. **Tjek varmtvandet på FW120, hvis det varer ved.**
 - Er sluttidspunktet passeret, før en planlagt start er nået, ryddes planen uden at sende noget. **Annullér plan** sender heller ikke noget til anlægget.
-- Boksen "FW120 viser nu: Frostsikring ✓" er FW120's egen melding. Det kan tage et par minutter, før den skifter.
+- Er dashboardet nede ved starttidspunktet, sendes kommandoerne først, når det kører igen.
+- Boksen "FW120 viser nu: Frostsikring ✓" er FW120's egen melding for **varmen**. Det kan tage et par minutter, før den skifter. For **varmt vand** kan dashboardet ikke kontrollere noget, så der står kun, at kommandoen er *sendt*.
 - Alle sendte kommandoer logges i `ht_control.log`.
 
 ## Sikkerhed
@@ -429,7 +470,7 @@ Andre værdier vises som "kode N – betydning ikke bekræftet".
 Dashboardet er lavet til dit **lokale netværk**.
 
 - Siden bruger almindelig HTTP uden kryptering, så PIN'en sendes i klartekst. **Åbn ikke porten mod internettet.**
-- Kun to faste kommandoer (`-b frost` og `-b auto`) kan sendes. Browseren kan ikke sende egen tekst til `ht_netclient`.
+- Kun de fire faste kommandoer i `actions` kan sendes. Browseren kan ikke sende egen tekst til `ht_netclient`. Temperaturerne kommer fra `ht_dashboard.json`, valideres til hele tal mellem 15 og 60, og kan ikke ændres fra browseren.
 - Efter 5 forkerte PIN-forsøg fra samme adresse låses ferietilstand i 5 minutter.
 - Uden `control_pin` kan der slet ikke sendes kommandoer.
 - `ht_dashboard.json` indeholder din PIN. Den ligger i `.gitignore`, og du bør give den rettigheder med `chmod 600`.
@@ -444,6 +485,9 @@ Dashboardet er lavet til dit **lokale netværk**.
 | Siden viser ingen FW120-bokse | `heizkreis1.rrd` mangler eller har ingen data. Tjek `rrdtool lastupdate …heizkreis1.rrd`. FW120 skal være tilsluttet bussen |
 | Rumtemperaturen viser en forkert værdi | `T_ist_HK` er FW120's egen føler. Sidder FW120 i selve fyret, viser den fyrets interne temperatur og ikke rumtemperaturen |
 | Ferietilstand er slået fra | `control_pin` er tom i `ht_dashboard.json`. Sæt en PIN og genstart tjenesten |
+| Afkrydsningsfeltet "Sænk også varmt vand" mangler | `holiday_dhw` er `false`, en af temperaturerne er uden for 15-60, eller en `holiday_dhw_…`-kommando mangler i `actions`. `python3 ht_dashboard.py discover` og `journalctl -u ht_dashboard` fortæller hvorfor |
+| "Varmt vand kunne IKKE sænkes" / "…sættes tilbage" | `ht_netclient -dhw_temp` fejlede. Se svaret under "Vis svar fra ht_netclient". Prøv kommandoen i terminalen (trin 7b). Dashboardet prøver igen hvert `retry_s`. Står varmtvandet forkert, så sæt det på FW120 eller med `echo n \| python3 ht_netclient.py -dhw_temp <grader>` |
+| Varmt vand har den forkerte temperatur efter ferien | `dhw_normal_temp` passer ikke til din normale indstilling. Ret den i `ht_dashboard.json`, genstart tjenesten, og sæt temperaturen rigtigt på FW120 |
 | "FEJL fra ht_netclient" | Sti til `ht_netclient.py` er forkert (`netclient`), eller `ht_proxy` kører ikke. `ht_netclient.py` skriver sin hjælpetekst ved hver kørsel, så et langt svar er normalt |
 | Kommandoen virker ikke, og FW120 ændrer sig ikke | Vent 2-3 minutter. Hjælper det ikke, så test kommandoen i terminalen (trin 7). HT3's forfatter nævner, at regulatorens type og fremstillingsdato afgør, om styring er mulig, og en bruger med en anden regulator kunne ikke ændre noget via `ht_netclient` ([forum](https://forum.fhem.de/index.php?topic=19445.255)) |
 | Graferne er tomme | Historikken starter, første gang dashboardet kører, og gemmer ét punkt i minuttet |
@@ -502,6 +546,10 @@ Hvis linjen er `for clientQueue in _ClientHandler._txqueue.items():`, så erstat
 ## Kendte begrænsninger
 
 - Afprøvet med **én** kombination: Heatronic 3, FW120 (kreds 1), ht_piduino og Raspberry Pi 1 Model B. Andre regulatorer kan sende andre felter eller kan ikke styres via `ht_netclient`.
+- **Varmt vand i ferietilstand (`-dhw_temp`) er ikke afprøvet på en FW120.** Kommandoen findes i `ht_netclient`'s hjælp med et område på 15-60 °C, men jeg har ikke bekræftet, hvad den gør på regulatoren. Test den (trin 7b), før du bruger den.
+- Dashboardet kan **ikke kontrollere**, at varmtvandstemperaturen er ændret. Feltet `T_soll` i varmtvandsfilen blandes af HT3 med andre sætpunkter og kan skifte værdi uden sammenhæng med din indstilling. Kontrollér på FW120's display.
+- Tilbagestillingen af varmt vand bruger `dhw_normal_temp` fra konfigurationen. Dashboardet læser ikke din oprindelige indstilling fra anlægget. Er `dhw_normal_temp` forkert, får du en forkert temperatur efter ferien.
+- Er dashboardets tilstandsfil (`ht_control_state.json`) slettet, mens ferietilstanden var aktiv, ved dashboardet ikke, at varmt vand blev sænket, og *Afslut* sender kun `-b auto`. Sæt så varmt vand tilbage på FW120.
 - Jeg har kun data fra **varmekreds 1**. Kredse uden data vises ikke. Flere kredse med data er ikke afprøvet.
 - **Ingen gas- eller elforbrug.** De findes ikke på bussen.
 - Kun ferietilstand kan styres fra dashboardet. `ht_netclient` understøtter flere driftsarter og varmtvandsindstillinger, men de er ikke koblet på.
@@ -515,7 +563,7 @@ Hvis linjen er `for clientQueue in _ClientHandler._txqueue.items():`, så erstat
 
 - **[hometop_HT3](https://github.com/norberts1/hometop_HT3)** af norberts1 (GPL-3.0) står for al kommunikation med varmeanlægget. Dashboardet kalder kun `rrdtool` og `ht_netclient.py` som eksterne programmer.
 - Dette er et privat projekt og ikke et officielt projekt fra Bosch, Junkers eller HT3.
-- **Brug på eget ansvar.** Ferietilstand sender kommandoer til dit varmeanlæg. Afprøv den som beskrevet i trin 7, og sørg for, at huset ikke kan fryse, hvis kommandoerne ikke virker.
+- **Brug på eget ansvar.** Ferietilstand sender kommandoer til dit varmeanlæg. Afprøv dem som beskrevet i trin 7, og sørg for, at huset ikke kan fryse, og at du ikke står uden varmt vand, hvis kommandoerne ikke virker.
 
 ### Licens
 

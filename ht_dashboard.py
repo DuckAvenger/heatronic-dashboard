@@ -24,9 +24,10 @@ ht_dashboard.py - Dashboard for Junkers/Bosch Heatronic + FW120 (hometop_HT3)
 * Laeser HT3's RRD-filer med 'rrdtool lastupdate' (kun Python 3 + rrdtool, ingen pip-pakker)
 * Gemmer selv 1 raekke/minut i ht_dashboard.sqlite til graferne
 * Viser KUN maalte vaerdier fra bussen - ingen estimater af gas/el
-* Viser alderen paa data; forældede bokse nedtones. Er en RRD-fil laast (HT3 skriver), bruges seneste kendte vaerdier.
-* FERIETILSTAND sender '-b frost' / '-b auto' via HT3's ht_netclient.py (kraever ht_proxy + ht_piduino).
-  Slaaet FRA indtil 'control_pin' er sat i ht_dashboard.json; kun de to kommandoer i 'actions' kan sendes.
+* Viser alderen paa data; foraeldede bokse nedtones. Er en RRD-fil laast (HT3 skriver), bruges seneste kendte vaerdier.
+* FERIETILSTAND sender '-b frost' / '-b auto' via HT3's ht_netclient.py (kraever ht_proxy + ht_piduino)
+  og kan ogsaa saenke varmt vand ('-dhw_temp'), som saettes tilbage ved slut.
+  Slaaet FRA indtil 'control_pin' er sat i ht_dashboard.json; kun de faste kommandoer i 'actions' kan sendes.
 
   python3 ht_dashboard.py discover   -> viser raa felter, alder og tolkning
   python3 ht_dashboard.py run        -> starter dashboard paa http://<pi>:8081
@@ -45,7 +46,7 @@ DEFAULTS = {
     "rrd_hc_pattern": "HT3_db_rrd_heizkreis{n}.rrd",   # FW120 heizkreis 1-4
     "hc_circuits": 4,
     "db": os.path.join(HERE, "ht_dashboard.sqlite"),
-    "sample_s": 15, "flush_s": 60, "stale_s": 300, "keep_days": 60, "scheduler_s": 30,
+    "sample_s": 15, "flush_s": 60, "stale_s": 300, "keep_days": 60, "scheduler_s": 30, "retry_s": 300,
     "host": "0.0.0.0", "port": 8081,
 
     # ---------------- FERIETILSTAND ----------------
@@ -54,15 +55,22 @@ DEFAULTS = {
     "netclient_stdin": "n\n",                       # svar paa 'Is controller-type any of CTxyz/CRxyz/CWxyz y/n ?'
     "netclient_timeout_s": 30,
     "holiday_temp": 15,                             # vises i dashboardet (FW120's frostsikring er indstillet paa FW120 selv)
+    # Varmt vand i ferietilstand: saenkes med 'ht_netclient.py -dhw_temp <grader>' og saettes tilbage ved slut.
+    # -dhw_temp accepterer 15-60. ADVARSEL: kommandoens virkning paa FW120 er IKKE afproevet - test den i terminalen foerst.
+    "holiday_dhw": True,                            # False = varmt vand indgaar slet ikke i ferietilstand
+    "holiday_dhw_temp": 15,                         # saettes under ferie
+    "dhw_normal_temp": 50,                          # saettes tilbage ved slut - SKAL passe til din normale varmtvandstemperatur
     "state_file": os.path.join(HERE, "ht_control_state.json"),
     "control_log": os.path.join(HERE, "ht_control.log"),
-    # Begge er afproevet paa FW120: '-b frost' (iskrystal) og '-b auto' (drejeknap paa auto).
+    # Afproevet paa FW120: '-b frost' (iskrystal) og '-b auto' (drejeknap paa auto). '-dhw_temp' er IKKE afproevet.
     "actions": {
         "holiday_on": [["-b", "frost"]],
         "holiday_off": [["-b", "auto"]],
+        "holiday_dhw_on": [["-dhw_temp", "{dhw_holiday}"]],
+        "holiday_dhw_off": [["-dhw_temp", "{dhw_normal}"]],
     },
 }
-ACTION_LABELS = {
+ACTION_LABELS = {                                   # de handlinger, browseren maa bede om
     "holiday_on": "Ferietilstand TIL",
     "holiday_off": "Ferietilstand FRA",
 }
@@ -332,6 +340,46 @@ def check_pin(cfg, ip, pin):
         raise ControlError("403|Forkert PIN.")
 
 
+# ---- varmt vand i ferietilstand
+def _temp(v, what):
+    try:
+        t = int(round(float(v)))
+    except (TypeError, ValueError):
+        raise ControlError("400|%s er ikke et tal i ht_dashboard.json." % what)
+    if not 15 <= t <= 60:
+        raise ControlError("400|%s skal være mellem 15 og 60 °C (grænserne for ht_netclient -dhw_temp)." % what)
+    return t
+
+
+def dhw_info(cfg):
+    """Er varmt vand i ferietilstand slaaet til og sat korrekt op? Temperaturer valideres (15-60)."""
+    info = {"available": False, "holiday": None, "normal": None, "problem": None}
+    if not cfg.get("holiday_dhw"):
+        return info
+    a = cfg["actions"]
+    if not (a.get("holiday_dhw_on") and a.get("holiday_dhw_off")):
+        info["problem"] = "holiday_dhw_on/holiday_dhw_off er ikke sat op i actions"
+        return info
+    try:
+        info["holiday"] = _temp(cfg["holiday_dhw_temp"], "holiday_dhw_temp")
+        info["normal"] = _temp(cfg["dhw_normal_temp"], "dhw_normal_temp")
+    except ControlError as e:
+        info["problem"] = str(e).partition("|")[2]
+        return info
+    info["available"] = True
+    return info
+
+
+def _subst(cfg, a):
+    s = str(a).replace("{temp}", str(cfg["holiday_temp"]))
+    if "{dhw_holiday}" in s or "{dhw_normal}" in s:
+        d = dhw_info(cfg)
+        if not d["available"]:
+            raise ControlError("400|Varmt vand er ikke sat korrekt op: %s" % (d["problem"] or "slået fra"))
+        s = s.replace("{dhw_holiday}", str(d["holiday"])).replace("{dhw_normal}", str(d["normal"]))
+    return s
+
+
 def run_netclient(cfg, args, stdin_text, timeout):
     p = subprocess.Popen([sys.executable, cfg["netclient"]] + [str(a) for a in args],
                          stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
@@ -356,7 +404,7 @@ def run_action(cfg, action):
     outs, ok = [], True
     with _ctl_lock:
         for argv in cmds:
-            args = [str(a).replace("{temp}", str(cfg["holiday_temp"])) for a in argv]
+            args = [_subst(cfg, a) for a in argv]
             rc, out = run_netclient(cfg, args, cfg["netclient_stdin"], cfg["netclient_timeout_s"])
             outs.append("$ ht_netclient.py %s\n%s" % (" ".join(args), out.strip()))
             if rc != 0:
@@ -367,6 +415,14 @@ def run_action(cfg, action):
     text = "\n".join(outs)[-2500:]
     ctl_log(cfg, "%s -> %s | %s" % (action, "OK" if ok else "FEJL", text.replace("\n", " / ")[:400]))
     return ok, text
+
+
+def _try_action(cfg, action):
+    """Som run_action, men en ControlError (fx manglende ht_netclient) giver (False, besked) i stedet for en undtagelse."""
+    try:
+        return run_action(cfg, action)
+    except ControlError as e:
+        return False, str(e).partition("|")[2] or str(e)
 
 
 def parse_local(s, what):
@@ -381,13 +437,67 @@ def _set_last(st, label, ok):
     st["last"] = {"label": label, "ts": int(time.time()), "ok": ok}
 
 
-def do_action(cfg, action, start=None, until=None):
+def _lower_dhw(cfg):
+    """Saenker varmt vand og noterer resultatet i tilstanden. Returnerer (ok, output)."""
+    ok, out = _try_action(cfg, "holiday_dhw_on")
+    with _state_lock:
+        st = load_state(cfg)
+        if st.get("holiday"):
+            st["holiday"]["dhw_ok"] = bool(ok)
+            if not ok:
+                st["holiday"]["retry"] = time.time() + cfg["retry_s"]
+            save_state(cfg, st)
+    return ok, out
+
+
+def finish_holiday(cfg, label):
+    """Afslutter ferietilstand: '-b auto', derefter varmt vand tilbage til normal. Returnerer (ok, output, advarsel).
+    ok=False: varmen blev IKKE sat tilbage (intet er aendret). Er kun varmt vand tilbage, markeres 'ending' og proeves igen."""
+    with _state_lock:
+        h = load_state(cfg).get("holiday")
+    out, warn = "", None
+    if not (h and h.get("ending")):
+        ok, out = _try_action(cfg, "holiday_off")
+        if not ok:
+            with _state_lock:
+                st = load_state(cfg)
+                _set_last(st, label + " - FEJL", False)
+                if st.get("holiday"):
+                    st["holiday"]["retry"] = time.time() + cfg["retry_s"]
+                save_state(cfg, st)
+            return False, out, None
+    if h and h.get("dhw"):
+        ok2, out2 = _try_action(cfg, "holiday_dhw_off")
+        out = (out + "\n" + out2).strip()
+        if not ok2:
+            with _state_lock:
+                st = load_state(cfg)
+                if st.get("holiday"):
+                    st["holiday"]["ending"] = True
+                    st["holiday"]["retry"] = time.time() + cfg["retry_s"]
+                _set_last(st, label + " - varmt vand ikke sat tilbage", False)
+                save_state(cfg, st)
+            warn = "Varmen er sat tilbage på automatik, men varmt vand kunne IKKE sættes tilbage til %s °C. Dashboardet prøver igen automatisk." % dhw_info(cfg)["normal"]
+            return True, out, warn
+    with _state_lock:
+        st = load_state(cfg)
+        st["holiday"] = None
+        _set_last(st, label, True)
+        save_state(cfg, st)
+    return True, out, None
+
+
+def do_action(cfg, action, start=None, until=None, dhw=False):
+    """Returnerer (ok, output, advarsel)."""
     if action not in ACTION_LABELS:
         raise ControlError("400|Ukendt handling.")
     now = time.time()
     if action == "holiday_on":
         if not cfg["actions"].get("holiday_on"):
             raise ControlError("400|holiday_on er ikke sat op i ht_dashboard.json.")
+        dhw_req = bool(dhw)
+        if dhw_req and not dhw_info(cfg)["available"]:
+            raise ControlError("400|Varmt vand er ikke slået til eller sat korrekt op i ht_dashboard.json: %s" % (dhw_info(cfg)["problem"] or "holiday_dhw er false"))
         start_ts = parse_local(start, "starttidspunkt") if start else None
         if start_ts is not None and start_ts <= now + 60:
             start_ts = None                                   # tidspunkt i denne/forrige minut = start nu
@@ -404,21 +514,29 @@ def do_action(cfg, action, start=None, until=None):
                 st = load_state(cfg)
                 _set_last(st, "Ferietilstand startet", ok)
                 if ok:
-                    st["holiday"] = {"status": "active", "start": int(now), "until": until_ts, "temp": cfg["holiday_temp"], "retry": 0}
+                    st["holiday"] = {"status": "active", "start": int(now), "until": until_ts, "temp": cfg["holiday_temp"],
+                                     "retry": 0, "dhw": dhw_req, "dhw_ok": False}
                 save_state(cfg, st)
-            return ok, out
+            warn = None
+            if ok and dhw_req:
+                ok2, out2 = _lower_dhw(cfg)
+                out = (out + "\n" + out2).strip()
+                if not ok2:
+                    warn = "Varmen er på frostsikring, men varmt vand kunne IKKE sænkes. Dashboardet prøver igen automatisk."
+            return ok, out, warn
         with _state_lock:                                     # PLANLAEG
             st = load_state(cfg)
-            st["holiday"] = {"status": "planned", "start": start_ts, "until": until_ts, "temp": cfg["holiday_temp"], "retry": 0}
+            st["holiday"] = {"status": "planned", "start": start_ts, "until": until_ts, "temp": cfg["holiday_temp"],
+                             "retry": 0, "dhw": dhw_req, "dhw_ok": False}
             _set_last(st, "Ferietilstand planlagt", True)
             save_state(cfg, st)
-        ctl_log(cfg, "Ferietilstand planlagt: start %s, slut %s" % (time.strftime("%Y-%m-%d %H:%M", time.localtime(start_ts)),
-                                                                   time.strftime("%Y-%m-%d %H:%M", time.localtime(until_ts)) if until_ts else "ingen"))
-        return True, "Planlagt - der sendes ingen kommando før starttidspunktet."
+        ctl_log(cfg, "Ferietilstand planlagt: start %s, slut %s, varmt vand %s" % (
+            time.strftime("%Y-%m-%d %H:%M", time.localtime(start_ts)),
+            time.strftime("%Y-%m-%d %H:%M", time.localtime(until_ts)) if until_ts else "ingen", "ja" if dhw_req else "nej"))
+        return True, "Planlagt - der sendes ingen kommando før starttidspunktet.", None
     # holiday_off
     with _state_lock:
-        st = load_state(cfg)
-    h = st.get("holiday")
+        h = load_state(cfg).get("holiday")
     if h and h.get("status") == "planned":                    # kun en plan: slet den, send intet til anlaegget
         with _state_lock:
             st = load_state(cfg)
@@ -426,24 +544,17 @@ def do_action(cfg, action, start=None, until=None):
             _set_last(st, "Planlagt ferietilstand annulleret", True)
             save_state(cfg, st)
         ctl_log(cfg, "Planlagt ferietilstand annulleret")
-        return True, "Den planlagte ferietilstand er annulleret (intet sendt til anlægget)."
-    ok, out = run_action(cfg, "holiday_off")
-    with _state_lock:
-        st = load_state(cfg)
-        _set_last(st, "Ferietilstand afsluttet", ok)
-        if ok:
-            st["holiday"] = None
-        save_state(cfg, st)
-    return ok, out
+        return True, "Den planlagte ferietilstand er annulleret (intet sendt til anlægget).", None
+    return finish_holiday(cfg, "Ferietilstand afsluttet")
 
 
 def scheduler(cfg, stop):
-    """Starter en planlagt ferietilstand og afslutter den ved sluttidspunktet (overlever genstart)."""
+    """Starter en planlagt ferietilstand, afslutter den ved sluttidspunktet og proever igen, hvis noget fejlede
+    (overlever genstart)."""
     while not stop.wait(cfg["scheduler_s"]):
         try:
             with _state_lock:
-                st = load_state(cfg)
-            h = st.get("holiday")
+                h = load_state(cfg).get("holiday")
             now = time.time()
             if not h or now < h.get("retry", 0):
                 continue
@@ -458,7 +569,7 @@ def scheduler(cfg, stop):
                         save_state(cfg, st)
                 elif now >= h["start"]:
                     ctl_log(cfg, "Starttidspunkt nået - sender holiday_on")
-                    ok, _ = run_action(cfg, "holiday_on")
+                    ok, _ = _try_action(cfg, "holiday_on")
                     with _state_lock:
                         st = load_state(cfg)
                         _set_last(st, "Ferietilstand startet (planlagt)", ok)
@@ -467,26 +578,26 @@ def scheduler(cfg, stop):
                                 st["holiday"]["status"] = "active"
                                 st["holiday"]["start"] = int(time.time())
                             else:
-                                st["holiday"]["retry"] = time.time() + 300      # proev igen om 5 min
+                                st["holiday"]["retry"] = time.time() + cfg["retry_s"]      # proev igen
                         save_state(cfg, st)
+                    if ok and h.get("dhw"):
+                        _lower_dhw(cfg)
+            elif h.get("ending"):                                 # varmen er tilbage, varmt vand mangler endnu
+                ctl_log(cfg, "Prøver igen: sætter varmt vand tilbage")
+                finish_holiday(cfg, "Ferietilstand afsluttet (automatisk)")
             elif h.get("until") and now >= h["until"]:
-                ctl_log(cfg, "Sluttidspunkt nået - sender holiday_off")
-                ok, _ = run_action(cfg, "holiday_off")
-                with _state_lock:
-                    st = load_state(cfg)
-                    _set_last(st, "Ferietilstand afsluttet (automatisk)", ok)
-                    if ok:
-                        st["holiday"] = None
-                    elif st.get("holiday"):
-                        st["holiday"]["retry"] = time.time() + 300
-                    save_state(cfg, st)
+                ctl_log(cfg, "Sluttidspunkt nået - afslutter ferietilstand")
+                finish_holiday(cfg, "Ferietilstand afsluttet (automatisk)")
+            elif h.get("dhw") and not h.get("dhw_ok"):            # varmen er paa frost, men varmt vand blev ikke saenket
+                ctl_log(cfg, "Prøver igen: sænker varmt vand")
+                _lower_dhw(cfg)
         except Exception as e:                                          # noqa
             ctl_log(cfg, "scheduler: %s" % e)
             try:
                 with _state_lock:
                     st = load_state(cfg)
                     if st.get("holiday"):
-                        st["holiday"]["retry"] = time.time() + 300
+                        st["holiday"]["retry"] = time.time() + cfg["retry_s"]
                         save_state(cfg, st)
             except Exception:
                 pass
@@ -499,7 +610,8 @@ def api_control_status(cfg):
     if h and "status" not in h:
         h["status"] = "active"                                          # gammel state-fil
     return {"enabled": control_enabled(cfg), "configured": bool(cfg["actions"].get("holiday_on")),
-            "holiday_temp": cfg["holiday_temp"], "holiday": h, "last": st.get("last"), "now": time.time()}
+            "holiday_temp": cfg["holiday_temp"], "holiday": h, "last": st.get("last"), "now": time.time(),
+            "dhw": dhw_info(cfg)}
 
 
 # ---------------------------------------------------------------- API
@@ -570,8 +682,13 @@ def cmd_discover(cfg):
         print("\nFW120 heizkreis 1: %s" % e)
     print("\nFerietilstand: %s" % ("AKTIV (control_pin er sat)" if control_enabled(cfg) else "slået fra (sæt control_pin i ht_dashboard.json)"))
     print("ht_netclient: %s (%s)" % (cfg["netclient"], "findes" if os.path.exists(cfg["netclient"]) else "FINDES IKKE"))
-    for k in ACTION_LABELS:
-        print("  %-12s %s" % (k, cfg["actions"].get(k) or "- ikke sat op -"))
+    for k in ("holiday_on", "holiday_off"):
+        print("  %-16s %s" % (k, cfg["actions"].get(k) or "- ikke sat op -"))
+    d = dhw_info(cfg)
+    if d["available"]:
+        print("Varmt vand i ferietilstand: JA - sænkes til %d °C og sættes tilbage til %d °C (ht_netclient -dhw_temp; IKKE afprøvet - test i terminalen først)" % (d["holiday"], d["normal"]))
+    else:
+        print("Varmt vand i ferietilstand: NEJ (%s)" % (d["problem"] or "holiday_dhw er false"))
     return 0
 
 
@@ -636,7 +753,7 @@ h2{font-size:12.5px;text-transform:uppercase;letter-spacing:.09em;color:var(--mu
 .old.tt::before{opacity:.3}
 .oldtag{display:inline-block;font-size:11.5px;font-weight:700;line-height:1.25;color:#c2410c;background:rgba(232,89,12,.12);border:1px solid rgba(232,89,12,.45);border-radius:12px;padding:3px 9px;max-width:100%}
 @media(prefers-color-scheme:dark){.oldtag{color:#ffa94d}}
-/* FW120 status */
+/* status */
 .stat{display:flex;align-items:center;gap:14px;padding:14px 16px}
 .stat.stt{background:var(--card);background:color-mix(in srgb,var(--a) 8%,var(--card));border-color:var(--line);border-color:color-mix(in srgb,var(--a) 38%,var(--line))}
 .st-b{min-width:0;flex:1}.st-top{display:flex;justify-content:space-between;align-items:center;gap:8px}
@@ -686,13 +803,18 @@ th{color:var(--mut);font-size:11.5px;text-transform:uppercase;letter-spacing:.05
 .tl-l{flex:1;min-width:28px;height:2px;border-radius:2px;background:var(--a);opacity:.5;position:relative}
 .tl-l::after{content:"";position:absolute;right:0;top:-4px;width:8px;height:8px;border-top:2px solid var(--a);border-right:2px solid var(--a);transform:rotate(45deg)}
 .chk{margin-top:12px;padding-top:10px;border-top:1px dashed rgba(127,127,127,.35);font-size:13px}
+.chk+.chk{border-top:0;margin-top:6px;padding-top:0}
 .chk span{display:inline-block;width:18px;font-weight:700}.chk.ok span{color:var(--ok)}.chk.wait span{color:var(--warn)}
 .panel{margin-top:16px;padding:16px;border:1px solid var(--line);border-radius:12px;background:rgba(127,127,127,.05)}
 .form{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;align-items:start}
 .fld label{display:block;font-size:12.5px;font-weight:650;margin-bottom:5px}.fld .opt{font-weight:400;color:var(--mut)}
 .fld input{width:100%;height:42px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:10px;padding:0 12px;font:inherit}
 .fld input:focus{outline:2px solid var(--acc);outline-offset:1px;border-color:transparent}
+.fld.wide{grid-column:1/-1}
+.fld label.ck{display:flex;align-items:center;gap:10px;cursor:pointer;font-size:14px;font-weight:650;margin:0}
+.fld .ck input{width:20px;height:20px;padding:0;border-radius:5px;accent-color:var(--acc);flex:none}
 .hint{font-size:11.5px;color:var(--mut);margin-top:5px}
+.fld.wide .hint{margin-left:30px}
 .actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}
 .btn{height:42px;border:1px solid var(--acc);background:var(--acc);color:#fff;border-radius:10px;padding:0 18px;font:inherit;font-weight:650;cursor:pointer}
 .btn:hover{filter:brightness(1.07)}.btn.ghost{background:transparent;color:var(--acc)}.btn:disabled{opacity:.5;cursor:not-allowed}
@@ -772,7 +894,6 @@ const IC={
  snow:'<path d="M12 2v20M4.2 7l15.6 10M19.8 7L4.2 17"/><path d="M9 4l3 2 3-2M9 20l3-2 3 2"/>',
  auto:'<path d="M21 12a9 9 0 0 1-15.5 6.2M3 12A9 9 0 0 1 18.5 5.8"/><path d="M18 2v4h-4M6 22v-4h4"/>',
  hand:'<path d="M4 6h8M16 6h4M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="14" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>',
- pump:'<circle cx="12" cy="12" r="3"/><path d="M12 3a9 9 0 0 1 9 9M12 21a9 9 0 0 1-9-9"/>',
  diff:'<path d="M7 17V7M7 7l-3 3M7 7l3 3M17 7v10M17 17l-3-3M17 17l3-3"/>',
  case:'<rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2M3 13h18"/>'};
 const svg=(k,sz)=>`<svg viewBox="0 0 24 24" width="${sz||18}" height="${sz||18}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${IC[k]||IC.therm}</svg>`;
@@ -867,6 +988,7 @@ function ttile(label,v,col,sats,ic,age,unit){const pills=(sats||[]).filter(s=>s&
  return `<div class="card tt${isOld(age)?" old":""}" style="--a:var(${col})"><div class="tt-top"><span class="lbl">${label}</span><span class="ib">${svg(ic)}</span></div><div class="val">${f(v)}${v!=null?` <small>${unit||"\u00b0C"}</small>`:""}</div><div class="pills">${pills}${oldTag(age)}</div></div>`}
 function stile(label,v,map,age){const m=map[v]||[f(v,0),"kode \u2013 betydning ikke bekræftet","st-unk","therm"];
  return `<div class="card stat stt ${m[2]}${isOld(age)?" old":""}"><span class="ib lg">${svg(m[3],24)}</span><div class="st-b"><div class="st-top"><span class="lbl">${label}</span><span class="code">kode ${f(v,0)}</span></div><div class="st-v">${m[0]}</div>${m[1]?`<div class="sub">${m[1]}</div>`:""}${isOld(age)?`<div style="margin-top:6px">${oldTag(age)}</div>`:""}</div></div>`}
+/* flamme-flise: fyrets flamme (samme værdi som under Drift og status) */
 function ftile(label,v,age){const o=on(v);return `<div class="card stat stt ${o?"st-flame":"st-poff"}${isOld(age)?" old":""}"><span class="ib lg">${svg("flame",24)}</span><div class="st-b"><div class="st-top"><span class="lbl">${label}</span></div><div class="st-v">${o?"Aktiv":"Fra"}</div><div class="sub">${o?"flammen er tændt":"flammen er slukket"}</div>${isOld(age)?`<div style="margin-top:6px">${oldTag(age)}</div>`:""}</div></div>`}
 function main(){
  if(!NOW)return;
@@ -899,16 +1021,16 @@ function main(){
   const flowK=Object.keys(v).find(k=>/flow_desired/.test(k)),
    known=new Set(["T_soll_HK","T_ist_HK","V_hk_pumpe","V_betriebs_art","V_tempera_niveau","V_operation_status",flowK]);
   Object.entries(v).filter(([k,x])=>!known.has(k)&&!/spare/i.test(k)&&x).forEach(([k,x])=>{t+=tile(esc(k),f(x,1),"","rå værdi")})});
- if(h.V_brenner_flamme!=null)st+=ftile("Flamme",h.V_brenner_flamme,ag);   /* fyrets flamme (samme værdi som under Drift og status) */
+ if(h.V_brenner_flamme!=null)st+=ftile("Flamme",h.V_brenner_flamme,ag);
  $("#temps").innerHTML=t||`<div class="card sub">Ingen temperaturer modtaget endnu.</div>`;
  $("#fwst").innerHTML=st;
  $("#hcnote").textContent=!HCD?"":(!used.length?"Ingen FW120-data modtaget"+(circ[0]&&circ[0].err?" ("+circ[0].err+")":"")+".":"");
 }
-function renderHC(d){HCD=d;SS=d.stale_s||SS;main()}
+function renderHC(d){const first=!HCD;HCD=d;SS=d.stale_s||SS;main();if(first&&C)control()}   /* første gang FW120-data er hentet: gentegn ferietilstand, så kontrollinjen kommer med med det samme */
 async function hcLive(){try{renderHC(await j("api/hc"))}catch(e){$("#hcnote").textContent="Fejl: "+e.message}}
 
 /* ---------------- FERIETILSTAND ---------------- */
-let C=null,pin=sessionStorage.getItem("ht_pin")||"",msgTxt="",msgCls="",lastOut="",startVal="",untilVal="",hmode="now",openD={};
+let C=null,pin=sessionStorage.getItem("ht_pin")||"",msgTxt="",msgCls="",lastOut="",startVal="",untilVal="",hmode="now",openD={},dhwChk=null;
 const pad=n=>String(n).padStart(2,"0"),localIn=d=>d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate())+"T"+pad(d.getHours())+":"+pad(d.getMinutes());
 const fmtT=ts=>new Date(ts*1000).toLocaleString("da-DK",{weekday:"short",day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"});
 const fmtIn=v=>new Date(v).toLocaleString("da-DK",{weekday:"short",day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"});
@@ -920,38 +1042,52 @@ function showMsg(txt,cls){msgTxt=txt;msgCls=cls;const m=$("#msg");if(m){m.textCo
 /* hvad FW120 selv melder lige nu - bruges til at kontrollere at ferietilstanden er slået igennem. Forældede data kan ikke bruges til kontrol. */
 function fwNow(){if(!HCD)return null;const c=HCD.circuits.find(c=>c.vals&&c.vals.V_tempera_niveau!=null);if(!c)return null;
  const v=c.vals,m=HC_NIVEAU[v.V_tempera_niveau];return{frost:v.V_tempera_niveau===1,stale:isOld(c.age),age:c.age,txt:(m?m[0]:"niveau "+v.V_tempera_niveau)+(has(v.T_soll_HK)?" ("+f(v.T_soll_HK)+" \u00b0C)":"")}}
+/* varmt vand: status-linje i ferietilstand-boksen. Der kan ikke kontrolleres, om FW120 har modtaget temperaturen (T_soll i warmwasser-filen blandes af HT3 med andre sætpunkter), så der står kun, hvad der er sendt. */
+function dhwLine(h,planned,D){const a=D.holiday,b=D.normal;
+ if(planned)return `<div class="chk"><span>\u2022</span>Varmt vand sænkes til <b>${a} \u00b0C</b> ved start og sættes tilbage til ${b} \u00b0C ved slut</div>`;
+ if(h.ending)return `<div class="chk wait"><span>\u2026</span>Varmen er tilbage på automatik, men <b>varmt vand er endnu ikke sat tilbage til ${b} \u00b0C</b> \u2013 dashboardet prøver igen</div>`;
+ if(h.dhw_ok)return `<div class="chk ok"><span>\u2713</span>Varmt vand sænket til <b>${a} \u00b0C</b> (kommandoen er sendt) \u2013 sættes tilbage til ${b} \u00b0C ved slut</div>`;
+ return `<div class="chk wait"><span>\u2026</span>Varmt vand er endnu ikke sænket til ${a} \u00b0C \u2013 dashboardet prøver igen</div>`}
 async function control(){
  try{C=await j("api/control_status")}catch(e){$("#ctl").textContent="Fejl: "+e.message;return}
  const el=$("#ctl");$("#hh").textContent="Ferietilstand ("+C.holiday_temp+" \u00b0C)";$("#hbadge").innerHTML="";
  if(!C.enabled){el.innerHTML=`<div style="font-weight:650">Ferietilstand er slået fra</div><div class="sub" style="margin-top:4px">Sæt en PIN i <code>ht_dashboard.json</code> (<code>"control_pin"</code>) og genstart tjenesten. Så får du her både <b>Start nu</b> og <b>Planlæg start</b>.</div>`;return}
  if(!C.configured){el.innerHTML=`<div style="font-weight:650">Ferietilstand er ikke sat op</div><div class="sub" style="margin-top:4px"><code>holiday_on</code> mangler i <code>ht_dashboard.json</code>. Fjern <code>"actions"</code> fra filen, så bruges standarden (<code>-b frost</code> / <code>-b auto</code>).</div>`;return}
+ const D=C.dhw||{available:false};if(dhwChk===null)dhwChk=!!D.available;
+ const dhwOn=!!(D.available&&dhwChk);
  const hol=C.holiday,planned=hol&&hol.status==="planned",min=localIn(new Date());
- $("#hbadge").innerHTML=!hol?`<span class="badge">Ikke aktiv</span>`:planned?`<span class="badge b-plan">Planlagt</span>`:`<span class="badge b-act">Aktiv</span>`;
+ $("#hbadge").innerHTML=!hol?`<span class="badge">Ikke aktiv</span>`:planned?`<span class="badge b-plan">Planlagt</span>`:`<span class="badge b-act">${hol.ending?"Afslutter":"Aktiv"}</span>`;
  /* 1. intro + valg */
+ const same=D.available&&D.holiday===+C.holiday_temp;
+ const intro=dhwOn?(same?`Varme og varmt vand indstilles til ${esc(C.holiday_temp)} \u00b0C`:`Varmen indstilles til ${esc(C.holiday_temp)} \u00b0C og varmt vand til ${D.holiday} \u00b0C`):`Indstilles til ${esc(C.holiday_temp)} \u00b0C`;
  let h=`<div class="vh"><span class="ib lg" style="--a:#e8590c">${svg("case",24)}</span>`
-  +`<div class="vh-t"><div class="card-t">Frostsikring mens du er væk</div><div class="sub">Indstilles til ${esc(C.holiday_temp)} \u00b0C \u2013 med det samme eller på et planlagt tidspunkt.</div></div>`
+  +`<div class="vh-t"><div class="card-t">Frostsikring mens du er væk</div><div class="sub">${intro} \u2013 med det samme eller på et planlagt tidspunkt.</div></div>`
   +`<div class="seg" role="radiogroup" aria-label="Start">`
   +`<button type="button" role="radio" class="${hmode==="now"?"on":""}" aria-checked="${hmode==="now"}" data-m="now">Start nu</button>`
   +`<button type="button" role="radio" class="${hmode==="plan"?"on":""}" aria-checked="${hmode==="plan"}" data-m="plan">Planlæg start</button></div></div>`;
  /* 2. status med tidslinje */
- if(hol){const a=fmtD(hol.start),u=hol.until?fmtD(hol.until):null,fw=planned?null:fwNow();
-  h+=`<div class="hol${planned?" plan":""}"><div class="hol-h"><i></i>${planned?"Ferietilstand er planlagt":"Ferietilstand er aktiv"}</div>`
+ if(hol){const a=fmtD(hol.start),u=hol.until?fmtD(hol.until):null,fw=(planned||hol.ending)?null:fwNow();
+  h+=`<div class="hol${planned?" plan":""}"><div class="hol-h"><i></i>${planned?"Ferietilstand er planlagt":hol.ending?"Ferietilstand afsluttes":"Ferietilstand er aktiv"}</div>`
    +`<div class="tl"><div class="tl-p"><div class="lbl">${planned?"Starter":"Startet"}</div><div class="tl-d">${a.d}</div><div class="tl-t">${a.t}</div></div><div class="tl-l"></div>`
    +`<div class="tl-p"><div class="lbl">Slutter</div>${u?`<div class="tl-d">${u.d}</div><div class="tl-t">${u.t}</div>`:`<div class="tl-d">Ingen</div><div class="tl-t sm">afslut manuelt</div>`}</div></div>`
    +(fw?(fw.stale?`<div class="chk wait"><span>\u2026</span>FW120-data er forældede (${fmtAge(fw.age)}) \u2013 kan ikke kontrollere, om frostsikringen er slået igennem</div>`
-     :`<div class="chk ${fw.frost?"ok":"wait"}"><span>${fw.frost?"\u2713":"\u2026"}</span>FW120 viser nu: <b>${esc(fw.txt)}</b>${fw.frost?"":" \u2013 ikke frostsikring endnu, det kan tage et par minutter"}</div>`):"")+`</div>`}
+     :`<div class="chk ${fw.frost?"ok":"wait"}"><span>${fw.frost?"\u2713":"\u2026"}</span>FW120 viser nu: <b>${esc(fw.txt)}</b>${fw.frost?"":" \u2013 ikke frostsikring endnu, det kan tage et par minutter"}</div>`):"")
+   +(hol.dhw&&D.available?dhwLine(hol,planned,D):"")+`</div>`}
  /* 3. formular */
  h+=`<div class="panel"><div class="form">`
   +(hmode==="plan"?`<div class="fld"><label for="hstart">Start</label><input id="hstart" type="datetime-local" min="${min}" value="${esc(startVal)}"></div>`:"")
   +`<div class="fld"><label for="huntil">Slut <span class="opt">(valgfrit)</span></label><input id="huntil" type="datetime-local" min="${min}" value="${esc(untilVal)}"><div class="hint">Lad feltet stå tomt for at afslutte manuelt.</div></div>`
-  +`<div class="fld"><label for="pin">PIN</label><input id="pin" type="password" inputmode="numeric" autocomplete="off" placeholder="PIN" value="${esc(pin)}"></div></div>`
+  +`<div class="fld"><label for="pin">PIN</label><input id="pin" type="password" inputmode="numeric" autocomplete="off" placeholder="PIN" value="${esc(pin)}"></div>`
+  +(D.available?`<div class="fld wide"><label class="ck"><input type="checkbox" id="hdhw" ${dhwChk?"checked":""}><span>Sænk også varmt vand til ${D.holiday} \u00b0C</span></label><div class="hint">Sættes tilbage til ${D.normal} \u00b0C, når ferietilstanden slutter.</div></div>`:"")
+  +`</div>`
   +`<div class="actions"><button class="btn" type="button" id="hgo">${hmode==="plan"?"Planlæg ferietilstand":"Start ferietilstand nu"}</button>`
   +`<button class="btn ghost" type="button" id="hoff">${planned?"Annullér plan":"Afslut ferietilstand"}</button></div>`
   +`<div id="msg" class="msg ${msgCls}" role="status" aria-live="polite">${esc(msgTxt)}</div></div>`;
  /* 4. bund */
  const l=C.last;
  h+=`<div class="foot"><div class="sub">${l?`Sidst: <b>${esc(l.label)}</b> ${fmtT(l.ts)} \u2013 ${l.ok?"uden fejl":"FEJLEDE"}`:"Ingen kommandoer sendt endnu"}. Status viser hvad der sidst blev <i>sendt</i>; FW120's egen status ses i boksene ovenfor.</div>`
-  +`<details data-k="info" ${openD.info?"open":""}><summary>Om ferietilstand</summary><p class="sub">Sætter FW120 på frostsikring (iskrystal), som du har målt til ${esc(C.holiday_temp)} \u00b0C. Temperaturen er indstillet på selve FW120 og ændres ikke herfra. Uden sluttidspunkt står varmen på frostsikring, indtil du trykker Afslut. Planlagt start og automatisk slut virker kun, mens dashboardet kører på Pi'en. Tidspunkter er Pi'ens lokale tid. PIN sendes uden kryptering på dit lokale netværk.</p></details>`
+  +`<details data-k="info" ${openD.info?"open":""}><summary>Om ferietilstand</summary><p class="sub">Sætter FW120 på frostsikring (iskrystal), som du har målt til ${esc(C.holiday_temp)} \u00b0C. Temperaturen er indstillet på selve FW120 og ændres ikke herfra. Uden sluttidspunkt står varmen på frostsikring, indtil du trykker Afslut. Planlagt start og automatisk slut virker kun, mens dashboardet kører på Pi'en. Tidspunkter er Pi'ens lokale tid. PIN sendes uden kryptering på dit lokale netværk.</p>`
+  +(D.available?`<p class="sub"><b>Varmt vand:</b> Hvis feltet er afkrydset, sænkes varmtvandets sætpunkt til ${D.holiday} \u00b0C med <code>ht_netclient.py -dhw_temp</code>, og det sættes tilbage til ${D.normal} \u00b0C ved slut. Kommandoen er ikke afprøvet på alle anlæg, så test den i terminalen først. Står tilbagestillingen på <code>dhw_normal_temp</code> forkert, får du den forkerte varmtvandstemperatur bagefter. Er varmtvandet sænket i længere tid, kan der vokse bakterier i lunkent vand. Lad det løbe varmt igennem, når du kommer hjem.</p>`:"")+`</details>`
   +(lastOut?`<details data-k="out" ${openD.out?"open":""}><summary>Vis svar fra ht_netclient</summary><pre>${esc(lastOut)}</pre></details>`:"")+`</div>`;
  el.innerHTML=h;
  el.querySelectorAll("details").forEach(d=>d.addEventListener("toggle",()=>{openD[d.dataset.k]=d.open}));
@@ -959,6 +1095,7 @@ async function control(){
  const hs=el.querySelector("#hstart");if(hs)hs.oninput=e=>{startVal=e.target.value};
  el.querySelector("#huntil").oninput=e=>{untilVal=e.target.value};
  el.querySelector("#pin").oninput=e=>{pin=e.target.value;sessionStorage.setItem("ht_pin",pin)};
+ const hd=el.querySelector("#hdhw");if(hd)hd.onchange=e=>{dhwChk=e.target.checked;control()};
  el.querySelector("#hgo").onclick=()=>send(hmode);el.querySelector("#hoff").onclick=()=>send("off");
 }
 async function send(mode){
@@ -966,14 +1103,17 @@ async function send(mode){
  if(mode==="plan"){if(!startVal){showMsg("Vælg et starttidspunkt for at planlægge.","err");const p=$("#hstart");if(p)p.focus();return}
   if(new Date(startVal)<=new Date()){showMsg("Starttidspunktet ligger i fortiden. Vælg et senere tidspunkt, eller brug Start nu.","err");return}}
  if(untilVal&&mode!=="off"&&new Date(untilVal)<=new Date(mode==="plan"?startVal:Date.now())){showMsg("Sluttidspunktet skal ligge efter starten.","err");return}
+ const D=C.dhw||{available:false},dh=!!(D.available&&dhwChk),dtxt=dh?" Varmt vand sænkes til "+D.holiday+" \u00b0C og sættes tilbage til "+D.normal+" \u00b0C ved slut.":"";
  let q,body;
- if(mode==="now"){q="Start ferietilstand nu (frostsikring "+C.holiday_temp+" \u00b0C)"+(untilVal?" indtil "+fmtIn(untilVal):", uden automatisk afslutning")+"?";body={action:"holiday_on",until:untilVal||null}}
- else if(mode==="plan"){q="Planlæg ferietilstand fra "+fmtIn(startVal)+(untilVal?" til "+fmtIn(untilVal):", uden automatisk afslutning")+"?";body={action:"holiday_on",start:startVal,until:untilVal||null}}
- else{const pl=C.holiday&&C.holiday.status==="planned";q=pl?"Annullér den planlagte ferietilstand?":"Afslut ferietilstand og sæt FW120 tilbage på automatik?";body={action:"holiday_off"}}
+ if(mode==="now"){q="Start ferietilstand nu (frostsikring "+C.holiday_temp+" \u00b0C)"+(untilVal?" indtil "+fmtIn(untilVal):", uden automatisk afslutning")+"?"+dtxt;body={action:"holiday_on",until:untilVal||null,dhw:dh}}
+ else if(mode==="plan"){q="Planlæg ferietilstand fra "+fmtIn(startVal)+(untilVal?" til "+fmtIn(untilVal):", uden automatisk afslutning")+"?"+dtxt;body={action:"holiday_on",start:startVal,until:untilVal||null,dhw:dh}}
+ else{const pl=C.holiday&&C.holiday.status==="planned",hd=C.holiday&&C.holiday.dhw&&D.available;
+  q=pl?"Annullér den planlagte ferietilstand?":"Afslut ferietilstand og sæt FW120 tilbage på automatik"+(hd?" og varmt vand tilbage til "+D.normal+" \u00b0C":"")+"?";body={action:"holiday_off"}}
  if(!confirm(q))return;
  showMsg("Sender…","");lastOut="";
  try{const r=await post(body);lastOut=r.output||"";
-  showMsg(r.ok?(mode==="now"?"Ferietilstand startet. Kontrollér i boksen ovenfor, at FW120 skifter til frostsikring (kan tage et par minutter).":mode==="plan"?"Ferietilstand planlagt.":"Afsluttet."):"FEJL fra ht_netclient \u2013 se svaret nedenfor.",r.ok?"ok":"err");
+  const base=r.ok?(mode==="now"?"Ferietilstand startet."+(dh?" Varmt vand er sat til "+D.holiday+" \u00b0C.":"")+" Kontrollér i boksen ovenfor, at FW120 skifter til frostsikring (kan tage et par minutter).":mode==="plan"?"Ferietilstand planlagt.":"Afsluttet."):"FEJL fra ht_netclient \u2013 se svaret nedenfor.";
+  if(r.warn)showMsg(base+"\n"+r.warn,"err");else showMsg(base,r.ok?"ok":"err");
   if(r.ok&&mode!=="off"){startVal="";untilVal="";if(mode==="plan")hmode="now"}}
  catch(e){showMsg(e.message,"err")}
  control()}
@@ -984,7 +1124,7 @@ function showTab(t){const g=t==="graf";$("#tab-over").hidden=g;$("#tab-graf").hi
  sessionStorage.setItem("ht_tab",t);if(g)charts()}
 $("#mt-over").onclick=()=>showTab("over");$("#mt-graf").onclick=()=>showTab("graf");
 showTab(sessionStorage.getItem("ht_tab")==="graf"?"graf":"over");
-tabs();live();hist();control();hcLive();setInterval(hcLive,10000);setInterval(live,5000);setInterval(hist,60000);setInterval(()=>{const a=document.activeElement;if(a&&a.tagName==="INPUT"&&a.closest("#ctl"))return;control()},10000);window.addEventListener("resize",charts);
+tabs();live();hist();control();hcLive();setInterval(hcLive,10000);setInterval(live,5000);setInterval(hist,60000);setInterval(()=>{const a=document.activeElement;if(a&&a.tagName==="INPUT"&&a.type!=="checkbox"&&a.closest("#ctl"))return;control()},10000);window.addEventListener("resize",charts);
 </script></body></html>"""
 
 
@@ -1041,8 +1181,11 @@ def make_handler(cfg):
                 st_, un_ = body.get("start"), body.get("until")
                 if (st_ is not None and not isinstance(st_, str)) or (un_ is not None and not isinstance(un_, str)):
                     raise ControlError("400|Ugyldig forespørgsel.")
-                ok, out = do_action(cfg, action, st_ or None, un_ or None)
-                self._send(200, json.dumps({"ok": ok, "output": out}), "application/json")
+                dhw = body.get("dhw", False)
+                if not isinstance(dhw, bool):
+                    raise ControlError("400|Ugyldig forespørgsel.")
+                ok, out, warn = do_action(cfg, action, st_ or None, un_ or None, dhw)
+                self._send(200, json.dumps({"ok": ok, "output": out, "warn": warn}), "application/json")
             except ControlError as e:
                 code, _, msg = str(e).partition("|")
                 self._send(int(code) if code.isdigit() else 400, json.dumps({"error": msg or str(e)}), "application/json")
@@ -1058,6 +1201,9 @@ def cmd_run(cfg):
     if control_enabled(cfg):
         threading.Thread(target=scheduler, args=(cfg, stop), daemon=True).start()
         ctl_log(cfg, "Ferietilstand AKTIV (netclient=%s)" % cfg["netclient"])
+        d = dhw_info(cfg)
+        if cfg.get("holiday_dhw") and not d["available"]:
+            ctl_log(cfg, "ADVARSEL: varmt vand i ferietilstand er ikke tilgængeligt: %s" % d["problem"])
     srv = ThreadingHTTPServer((cfg["host"], cfg["port"]), make_handler(cfg))
     print("Dashboard: http://%s:%d" % (cfg["host"], cfg["port"]), flush=True)
     try:
