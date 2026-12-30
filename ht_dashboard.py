@@ -845,6 +845,7 @@ th{color:var(--mut);font-size:11.5px;text-transform:uppercase;letter-spacing:.05
 .foot{border-top:1px solid var(--line);margin-top:16px;padding-top:12px}
 .msg{margin-top:14px;font-size:13px;white-space:pre-wrap;word-break:break-word;border-radius:10px;padding:9px 12px;background:rgba(127,127,127,.10)}.msg:empty{display:none}
 .msg.ok{color:var(--ok);background:rgba(47,158,68,.10);border:1px solid rgba(47,158,68,.3)}
+.msg.note{color:var(--fg);background:rgba(240,140,0,.10);border:1px solid rgba(240,140,0,.45)}
 .msg.err{color:#e03131;font-weight:600;background:rgba(224,49,49,.08);border:1px solid rgba(224,49,49,.3)}
 details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}details p{margin:6px 0 0}
 pre{background:rgba(127,127,127,.12);padding:10px;border-radius:10px;overflow:auto;font-size:12px;max-height:260px}
@@ -1077,14 +1078,15 @@ function dhwLine(h,planned,D){const a=D.holiday,b=D.normal;
 /* efter en afslutning: kontrollér, at FW120 faktisk er tilbage på Auto. ht_netclient afslutter uden fejl, selv om intet nåede frem. */
 function afterCard(A,D){
  const fw=fwNow(),el=Math.max(0,Date.now()/1000-A.ts),at=fmtD(A.ts).t;
- let cls,ic,txt,again=false;
+ let cls,ic,txt,again=false,nc=false;
  if(!fw){cls="wait";ic="\u2026";txt="FW120-data mangler \u2013 kan ikke bekræfte afslutningen";again=el>180}
  else if(fw.stale){cls="warn";ic="!";txt=`FW120-data er forældede (${fmtAge(fw.age)}) \u2013 kan ikke bekræfte, at varmen er tilbage på Auto`;again=true}
  else if(fw.ts<A.ts){if(el<180){cls="wait";ic="\u2026";txt="Venter på, at FW120 melder tilbage efter afslutningen\u2026"}else{cls="warn";ic="!";txt=`Intet nyt fra FW120 ${fmtAge(el)} efter afslutningen \u2013 seneste måling er fra før kommandoen`;again=true}}
- else if(fw.auto){if(el>1800)return "";cls="ok";ic="\u2713";txt=`FW120 er tilbage på <b>Auto</b> (bekræftet kl. ${fmtD(fw.ts).t})`}
+ else if(fw.auto){if(el>7200)return "";cls="wait";ic="?";txt=`FW120 melder <b>Auto</b> (kl. ${fmtD(fw.ts).t}). <b>Kig på FW120's display:</b> står der <b>NC</b> eller \u201dNETCOM AKTIV\u201d, er regulatoren stadig i NetCom-mode og følger ikke sit eget program. Svar <b>Ja</b> til \u201dAfbryd driftsart Netcom?\u201d. Står uret og ingen NC, er du færdig.`;nc=true}
  else{const early=el<120;cls=early?"wait":"warn";ic=early?"\u2026":"!";txt=`FW120 står stadig på <b>${esc(fw.statusTxt)}</b> med temperaturniveau <b>${esc(fw.lvl)}</b>, ${fmtAge(el)} efter afslutningen`+(early?" \u2013 giv den et par minutter":" \u2013 kommandoen ser ikke ud til at være modtaget");again=!early}
  const dh=A.dhw&&D&&D.available?`<div class="chk"><span>\u2022</span>Varmt vand: kommandoen om ${D.normal} \u00b0C er sendt \u2013 kan ikke bekræftes herfra, så kontrollér på FW120's display</div>`:"";
- return `<div class="aft${cls==="warn"?" bad":""}"><div class="hol-h">Afslutning sendt kl. ${at}</div><div class="chk ${cls}"><span>${ic}</span>${txt}</div>${dh}`
+ const ncn=nc?"":`<div class="chk"><span>\u2022</span><b>NetCom:</b> dashboardet kan ikke se, om FW120 er i NetCom-mode. Står der NC på FW120's display, så svar Ja til \u201dAfbryd driftsart Netcom?\u201d</div>`;
+ return `<div class="aft${cls==="warn"?" bad":""}"><div class="hol-h">Afslutning sendt kl. ${at} \u2013 tjek FW120's display</div><div class="chk ${cls}"><span>${ic}</span>${txt}</div>${dh}${ncn}`
   +(again?`<div class="actions" style="margin-top:10px"><button class="btn ghost" type="button" id="hagain">Send afslutning igen</button></div>`:"")+`</div>`}
 function typing(){const a=document.activeElement;return !!(a&&a.tagName==="INPUT"&&a.type!=="checkbox"&&a.closest("#ctl"))}
 async function control(force){
@@ -1120,7 +1122,7 @@ function renderCtl(force){
    +`<div class="tl-p"><div class="lbl">Slutter</div>${u?`<div class="tl-d">${u.d}</div><div class="tl-t">${u.t}</div>`:`<div class="tl-d">Ingen</div><div class="tl-t sm">afslut manuelt</div>`}</div></div>`
    +(fw?(fw.stale?`<div class="chk wait"><span>\u2026</span>FW120-data er forældede (${fmtAge(fw.age)}) \u2013 kan ikke kontrollere, om frostsikringen er slået igennem</div>`
      :fw.ts<hol.start?`<div class="chk wait"><span>\u2026</span>Venter på, at FW120 melder tilbage efter start\u2026</div>`
-     :`<div class="chk ${fw.frost?"ok":"wait"}"><span>${fw.frost?"\u2713":"\u2026"}</span>FW120 viser nu: <b>${esc(fw.txt)}</b>${fw.frost?"":" \u2013 ikke frostsikring endnu, det kan tage et par minutter"}</div>`):"")
+     :`<div class="chk ${fw.frost?"ok":"wait"}"><span>${fw.frost?"\u2713":"\u2026"}</span>FW120 viser nu: <b>${esc(fw.txt)}</b>${fw.frost?". <b>NC</b> på displayet (\u201dNETCOM AKTIV: FROST\u201d) er forventet og normalt":" \u2013 ikke frostsikring endnu, det kan tage et par minutter"}</div>`):"")
    +(hol.dhw&&D.available?dhwLine(hol,planned,D):"")+`</div>`}
  else if(A)h+=afterCard(A,D);
  /* 3. formular */
@@ -1137,6 +1139,7 @@ function renderCtl(force){
  const l=C.last;
  h+=`<div class="foot"><div class="sub">${l?`Sidst: <b>${esc(l.label)}</b> ${fmtT(l.ts)} \u2013 ${l.ok?(l.sent===false?"gemt":"kommando sendt, ikke bekræftet af anlægget"):"FEJLEDE"}`:"Ingen kommandoer sendt endnu"}. FW120's egen melding ses i boksene ovenfor.</div>`
   +`<details data-k="info" ${openD.info?"open":""}><summary>Om ferietilstand</summary><p class="sub">Sætter FW120 på frostsikring (iskrystal), som du har målt til ${esc(C.holiday_temp)} \u00b0C. Temperaturen er indstillet på selve FW120 og ændres ikke herfra. Uden sluttidspunkt står varmen på frostsikring, indtil du trykker Afslut. Planlagt start og automatisk slut virker kun, mens dashboardet kører på Pi'en. Tidspunkter er Pi'ens lokale tid. PIN sendes uden kryptering på dit lokale netværk.</p>`
+  +`<p class="sub"><b>NetCom-mode:</b> <code>ht_netclient</code> melder sig som et NetCom-modem og sætter FW120 i NetCom-mode. Displayet viser <b>NETCOM AKTIV: FROST</b> (og <b>NC</b>) efter start. Det er forventet. Efter afslutning (<code>-b auto</code>) står regulatoren på Auto, men stadig i NetCom-mode (<b>NETCOM AKTIV: AUTO</b>), og <code>ht_netclient</code> har ingen kommando til at afslutte det. Det gør du på FW120: svar <b>Ja</b> til \u201dAfbryd driftsart Netcom?\u201d. Dashboardet kan ikke se NetCom, så kig på displayet. Nye optagelser fra min egen FW120 tyder på, at <code>-b auto</code> fra normal drift (uret) ikke sætter NetCom, men det er ikke afprøvet bredt.</p>`
   +`<p class="sub"><b>Kontrol:</b> <code>ht_netclient</code> afslutter normalt, også når intet er nået frem til anlægget. Dashboardet siger derfor kun, at en kommando er <i>sendt</i>, og sammenligner bagefter med FW120's egen melding (Frostsikring efter start, Auto efter afslutning). Mangler bekræftelsen, kan du sende afslutningen igen. Er du i tvivl om varmen, så drej drejeknappen på FW120 til Auto.</p>`
   +(D.available?`<p class="sub"><b>Varmt vand:</b> Hvis feltet er afkrydset, sænkes varmtvandets sætpunkt til ${D.holiday} \u00b0C med <code>ht_netclient.py -dhw_temp</code>, og det sættes tilbage til ${D.normal} \u00b0C ved slut. Kommandoen er ikke afprøvet på alle anlæg, og dashboardet kan ikke se, om den virkede, så test den i terminalen først og kontrollér på FW120's display. Står tilbagestillingen på <code>dhw_normal_temp</code> forkert, får du den forkerte varmtvandstemperatur bagefter. Er varmtvandet sænket i længere tid, kan der vokse bakterier i lunkent vand. Lad det løbe varmt igennem, når du kommer hjem.</p>`:"")+`</details>`
   +(lastOut?`<details data-k="out" ${openD.out?"open":""}><summary>Vis svar fra ht_netclient</summary><pre>${esc(lastOut)}</pre></details>`:"")+`</div>`;
@@ -1162,7 +1165,7 @@ async function send(mode){
  else if(mode==="plan"){q="Planlæg ferietilstand fra "+fmtIn(startVal)+(untilVal?" til "+fmtIn(untilVal):", uden automatisk afslutning")+"?"+dtxt;body={action:"holiday_on",start:startVal,until:untilVal||null,dhw:dh}}
  else if(mode==="again"){const A=C.after||{};q="Send afslutningen igen (FW120 til Auto"+(A.dhw&&D.available?" og varmt vand til "+D.normal+" \u00b0C":"")+")?";body={action:"holiday_off"}}
  else{const pl=C.holiday&&C.holiday.status==="planned",hd=C.holiday&&C.holiday.dhw&&D.available;
-  q=pl?"Annullér den planlagte ferietilstand?":"Afslut ferietilstand og sæt FW120 tilbage på automatik"+(hd?" og varmt vand tilbage til "+D.normal+" \u00b0C":"")+"?";body={action:"holiday_off"}}
+  q=pl?"Annullér den planlagte ferietilstand?":"Afslut ferietilstand og sæt FW120 tilbage på automatik"+(hd?" og varmt vand tilbage til "+D.normal+" \u00b0C":"")+"?\n\nBagefter: Står der NC på FW120's display, så svar Ja til \u201dAfbryd driftsart Netcom?\u201d.";body={action:"holiday_off"}}
  if(!confirm(q))return;
  showMsg("Sender…","");lastOut="";
  try{const r=await post(body);lastOut=r.output||"";
@@ -1170,8 +1173,8 @@ async function send(mode){
    :mode==="now"?"Kommandoerne er sendt"+(dh?" (også varmt vand, som du selv skal kontrollere på FW120's display)":"")+", men ikke bekræftet af anlægget. Kontrollér i boksen ovenfor, at FW120 skifter til frostsikring (kan tage et par minutter)."
    :mode==="plan"?"Ferietilstand planlagt."
    :C.holiday&&C.holiday.status==="planned"?"Planen er annulleret."
-   :"Afslutningen er sendt, men ikke bekræftet af anlægget. Kontrollér i boksen ovenfor, at FW120 er tilbage på Auto.";
-  if(r.warn)showMsg(base+"\n"+r.warn,"err");else showMsg(base,r.ok?"ok":"err");
+   :"Afslutningen er sendt, men ikke bekræftet af anlægget. VIGTIGT: Kig på FW120's display. Står der NC eller NETCOM AKTIV, så svar Ja til \u201dAfbryd driftsart Netcom?\u201d (dashboardet kan ikke se NetCom).";
+  if(r.warn)showMsg(base+"\n"+r.warn,"err");else showMsg(base,!r.ok?"err":(mode==="plan"||C.holiday&&C.holiday.status==="planned")?"ok":"note");
   if(r.ok&&ends){startVal="";untilVal="";if(mode==="plan")hmode="now"}}
  catch(e){showMsg(e.message,"err")}
  control(true)}

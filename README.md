@@ -7,6 +7,8 @@ Et lille webdashboard til en **Junkers/Bosch Heatronic**-varmekedel med **FW120*
 
 > **Bygger på [hometop_HT3](https://github.com/norberts1/hometop_HT3).** Dashboardet kan ikke bruges uden det projekt: HT3 læser busdata fra varmeanlægget og gemmer dem i RRD-filer, som dashboardet viser, og HT3's `ht_netclient.py` sender kommandoerne til ferietilstand. Se [Bygger på hometop_HT3](#bygger-på-hometop_ht3).
 
+> **Ferietilstand sætter FW120 i NetCom-mode.** Regulatoren viser *NETCOM AKTIV* og *NC*, og efter ferien skal du svare **Ja** til *Afbryd driftsart Netcom?* på selve FW120. Dashboardet kan ikke se NetCom. Se [NetCom-mode](#netcom-mode).
+
 > **Vil du bruge ferietilstand, så læs [trin 7a](#7-ret-ht_proxy-og-afprøv-ferietilstand-før-du-stoler-på-den).** `ht_proxy` kan i HT3's egen version holde op med at levere data, første gang `ht_netclient` tilslutter, og så kan hverken dashboardet eller du se, om en kommando er nået frem.
 
 - [Indledning](#indledning)
@@ -17,6 +19,7 @@ Et lille webdashboard til en **Junkers/Bosch Heatronic**-varmekedel med **FW120*
 - [Installation](#installation)
 - [Konfiguration](#konfiguration)
 - [Sådan virker det](#sådan-virker-det)
+- [NetCom-mode](#netcom-mode)
 - [Sikkerhed](#sikkerhed)
 - [Fejlfinding](#fejlfinding)
 - [Kendte begrænsninger](#kendte-begrænsninger)
@@ -55,7 +58,7 @@ Dette projekt er privat og er ikke tilknyttet HT3's forfatter, Bosch eller Junke
 - Temperaturer: udetemperatur, rumtemperatur, fremløbstemperatur og varmt vand. Den målte værdi står stort, og den indstillede værdi står som en farvet pille i samme boks. Retur, ΔT og blandeventil vises, hvis anlægget sender dem.
 - Status: driftsstatus (Auto/Manuel) og temperaturniveau (Dag/Nat/Frostsikring) fra FW120 samt **flammen** (tændt/slukket) fra fyret.
 - Ferietilstand: **Start nu** eller **Planlæg start**, valgfrit sluttidspunkt og **Afslut**. Varmen sættes på frostsikring, og **varmt vand kan sænkes samtidig** (et afkrydsningsfelt) og sættes tilbage ved slut.
-- **Kontrol i stedet for tillid:** Dashboardet siger kun, at en kommando er *sendt*, og sammenligner derefter med FW120's egen melding: Frostsikring efter start og Auto efter afslutning. Mangler bekræftelsen, står der hvorfor, og du kan **sende afslutningen igen**. Stopper HT3's data omkring en kommando, får du en rød advarsel.
+- **Kontrol i stedet for tillid:** Dashboardet siger kun, at en kommando er *sendt*, og sammenligner derefter med FW120's egen melding: Frostsikring efter start og Auto efter afslutning. Mangler bekræftelsen, står der hvorfor, og du kan **sende afslutningen igen**. Stopper HT3's data omkring en kommando, får du en rød advarsel. **NetCom kan dashboardet ikke se**, så efter afslutning bliver du bedt om at kigge på FW120's display ([NetCom-mode](#netcom-mode)).
 - **Alder på data:** Er data gamle, vises et banner med alderen (fx "3 t. 20 min." eller "1256 dage"), og de berørte bokse bliver nedtonede med en mærkat. Se [Banneret "Data er ikke friske"](#banneret-data-er-ikke-friske).
 
 **Fanen Graf og drift**
@@ -375,13 +378,13 @@ cd ~/hometop_HT3/HT3/sw
 echo n | python3 ht_netclient.py -b frost
 ```
 
-Vent et par minutter, og se på dashboardet: **Temperaturniveau** skal skifte til *Frostsikring*, og rumtemperaturens indstillede værdi skal falde til frostsikringsværdien. **Tjek også, at tidsmærket øverst stadig opdateres.** Står det stille, så se [Fejlfinding](#data-stopper-efter-en-kommando). Send derefter anlægget tilbage:
+Vent et par minutter, og se på dashboardet: **Temperaturniveau** skal skifte til *Frostsikring*, og rumtemperaturens indstillede værdi skal falde til frostsikringsværdien. På FW120's display står der nu **NETCOM AKTIV: FROST** og **NC**. Det er forventet, se [NetCom-mode](#netcom-mode). **Tjek også, at tidsmærket øverst stadig opdateres.** Står det stille, så se [Fejlfinding](#data-stopper-efter-en-kommando). Send derefter anlægget tilbage:
 
 ```bash
 echo n | python3 ht_netclient.py -b auto
 ```
 
-**Driftsstatus** skal gå tilbage til *Auto*. Er du i tvivl, så drej drejeknappen på FW120 til Auto.
+**Driftsstatus** skal gå tilbage til *Auto*. På FW120 står der nu **NETCOM AKTIV: AUTO** og **NC**: regulatoren er stadig i NetCom-mode. Svar **Ja** til *Afbryd driftsart Netcom?* på FW120, så står uret igen uden NC. Er du i tvivl om varmen, så drej drejeknappen på FW120 til Auto.
 
 **7c. Varmt vand (kun hvis du vil bruge det)**
 
@@ -535,6 +538,40 @@ Først varmen, derefter varmt vand.
 - Ved slut sættes varmen tilbage først. Fejler `-b auto`, ændres intet, og varmt vand røres ikke.
 - Fejler tilbagestillingen af varmt vand ved slut, står varmen på automatik, men varmt vand er stadig sænket. Ferietilstanden vises som "Afslutter", og dashboardet prøver igen. **Tjek varmtvandet på FW120, hvis det varer ved.**
 
+## NetCom-mode
+
+Det her har jeg set på min egen FW120. Jeg har ikke fundet det beskrevet i en manual, og jeg ved ikke, om det er det samme på andre regulatorer.
+
+**Hvad det er.** `ht_netclient.py` melder sig på bussen som et *NetCom-modem* (i HT3's kode er klienttypen `DT_MODEM`, og busenhed 189 hedder "Modem(MBLAN/NetCom)"). Docstringen til `set_betriebsart` i `ht_yanetcom.py` siger det direkte: *"As result, the display on regulator (FWxyz) will show 'NC'. This means 'NetCom-mode'."* Hver gang en driftsart ændres med `-b`, viser FW120 derfor **NETCOM AKTIV: …** og **NC** i stedet for uret.
+
+**Det, jeg har set på displayet:**
+
+| Kommando | FW120 stod på | Displayet viste |
+|---|---|---|
+| `-b frost` | Normal drift (uret, Auto) | **NETCOM AKTIV: FROST** og NC |
+| `-b auto` | NetCom Frost | **NETCOM AKTIV: AUTO** og NC |
+| `-b auto` | Normal drift (uret, Auto) | Ingen NC (det er set en gang) |
+| Svar **Ja** til *Afbryd driftsart Netcom?* | NetCom (Frost eller Auto) | Uret er tilbage, ingen NC |
+
+**Konsekvenser:**
+
+- **`-b auto` afslutter ikke NetCom.** Efter en ferie står FW120 på *NETCOM AKTIV: AUTO*. Varmen er på Auto, men regulatoren er stadig i NetCom-mode. Jeg ved ikke, om den i den tilstand følger sit eget tidsprogram på samme måde som normalt. Kig på **Temperaturniveau** i dashboardet ved det næste skiftetidspunkt (fx Dag → Nat) for at se, om det skifter.
+- **Du afslutter NetCom på FW120.** Drej på knappen, så dialogen *Afbryd driftsart Netcom?* kommer frem, vælg **Ja**, og tryk ok. Efter det står uret igen, og NC er væk. Det virkede hos mig.
+- **Dashboardet kan ikke se NetCom.** Jeg har sammenlignet alle felter i `heizkreis1`-filen (`V_betriebs_art`, `V_operation_status`, `V_tempera_niveau` m.fl.) før og efter Ja, og de var ens. Jeg har også optaget busdata med `ht_binlogclient.py`: besked 357 (heizkreis 1) er **byte for byte identisk** i normal drift med drejeknappen på Auto og i NetCom Auto. Derfor kan dashboardet hverken bekræfte, at NetCom er startet, eller at det er afsluttet. Det siger kun, hvad FW120 melder om driftsart og temperaturniveau.
+- **Der findes ingen kommando i HT3 til at afslutte NetCom.** `ht_netclient.py` har kun `-t`, `-tmod`, `-b`, `-hc`, `-dhw_…`, `-ht_adr`, `-ht_rst` og `-version`, og `set_betriebsart` sender kun værdierne 1-4 (frost, sparen, heizen, auto). I optagelsen sendte regulatoren ikke nogen besked, jeg kunne se, da jeg svarede Ja. Jeg har **ikke** forsøgt at skrive andre værdier til bussen. Felterne ved siden af driftsarten er dine temperaturindstillinger, og jeg ved ikke, hvad en gættet værdi ville gøre. Prøv ikke `-ht_rst` eller `-ht_adr` for at komme af med NetCom.
+
+**Hvad dashboardet gør:**
+
+- Efter **Start**: "FW120 viser Frostsikring ✓. NC på displayet er forventet og normalt."
+- Efter **Afslut**: Et kort med et spørgsmålstegn i stedet for et grønt flueben: "FW120 melder Auto. Kig på FW120's display: står der NC eller NETCOM AKTIV, er regulatoren stadig i NetCom-mode. Svar Ja…" Kortet står i to timer.
+- Bekræftelsesdialogen og beskeden efter Afslut minder om det samme.
+
+Sådan ser kortet ud efter Afslut. FW120 melder *Auto*, men dashboardet kan ikke se, om regulatoren stadig er i NetCom-mode, så det beder dig kigge på displayet:
+
+![Kort efter Afslut: tjek FW120's display for NC](docs/screenshots/netcom-efter-afslut.png)
+
+**Vil du undgå NetCom helt**, kan du bruge FW120's eget ferieprogram i regulatorens menu. Det er regulatorens egen funktion og går ikke gennem `ht_netclient`, så den sætter ikke NetCom. Jeg har ikke afprøvet det, og dashboardet kan ikke starte det. Jeg ved ikke, om det også sænker varmtvandet.
+
 ## Sikkerhed
 
 Dashboardet er lavet til dit **lokale netværk**.
@@ -550,6 +587,7 @@ Dashboardet er lavet til dit **lokale netværk**.
 | Symptom | Årsag og løsning |
 |---|---|
 | Banneret "Data er ikke friske" | Se [næste afsnit](#banneret-data-er-ikke-friske). Lige efter en installation eller en genstart er det normalt og går over af sig selv |
+| FW120 viser NETCOM AKTIV / NC | Forventet efter en kommando med `ht_netclient`. Svar **Ja** til *Afbryd driftsart Netcom?* på FW120. Se [NetCom-mode](#netcom-mode) |
 | Data stopper, efter jeg har sendt en kommando | Se [Data stopper efter en kommando](#data-stopper-efter-en-kommando) |
 | "Afslutning sendt", men FW120 står stadig på Manuel | Kommandoen er ikke nået frem. Tryk **Send afslutning igen**, eller drej FW120's drejeknap til Auto. Tjek derefter [Data stopper efter en kommando](#data-stopper-efter-en-kommando) |
 | "Filen kan ikke læses lige nu" eller `rrdtool: ERROR: could not lock RRD` | HT3 skriver til filen lige nu (normalt lige efter en installation). Dashboardet viser de seneste kendte værdier og prøver igen. Vent |
@@ -629,6 +667,7 @@ Dashboardet gemmer ikke forældede værdier i grafen. Der kommer derfor et hul i
 
 - Afprøvet med **én** kombination: Heatronic 3, FW120 (kreds 1), ht_piduino og Raspberry Pi 1 Model B. Andre regulatorer kan sende andre felter eller kan ikke styres via `ht_netclient`.
 - **`ht_netclient` bekræfter ikke, at en kommando er nået frem.** Dashboardet sammenligner derfor med FW120's egen melding (se [Sendt er ikke det samme som modtaget](#sendt-er-ikke-det-samme-som-modtaget)). Stopper HT3's data omkring kommandoen, kan det ikke bekræftes, og du skal selv kontrollere varmen på FW120.
+- **NetCom-mode afsluttes ikke af HT3.** `-b auto` efterlader FW120 i *NETCOM AKTIV: AUTO*, og du skal svare Ja på regulatoren. Dashboardet kan ikke se NetCom ([NetCom-mode](#netcom-mode)). Jeg har ikke afprøvet, om regulatoren i NetCom Auto følger sit tidsprogram på samme måde som normalt.
 - **Rettelsen til `ht_proxy` (trin 7a) ligger uden for dette projekt** og forsvinder ved en ny installation eller opdatering af HT3. Hos mig var der to steder med fejlen (linje 294 og 329), og trin 7a retter begge. Jeg har ikke set resten af `ht_proxy_if.py` og kan ikke love, at der ikke er flere.
 - **Varmt vand i ferietilstand (`-dhw_temp`) er ikke afprøvet på en FW120.** Kommandoen findes i `ht_netclient`'s hjælp med et område på 15-60 °C, men jeg har ikke bekræftet, hvad den gør på regulatoren. Test den (trin 7c), før du bruger den.
 - Dashboardet kan **ikke kontrollere**, at varmtvandstemperaturen er ændret. Feltet `T_soll` i varmtvandsfilen blandes af HT3 med andre sætpunkter og kan skifte værdi uden sammenhæng med din indstilling. Kontrollér på FW120's display.
